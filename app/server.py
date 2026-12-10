@@ -36,6 +36,7 @@ class ExecuteBody(Ids):
     snapshot: bool = True
     detach_stopped: bool = False
     keep_web_ports: bool = True
+    allow_beyond_report: bool = False
     confirm: str = ""
 
 

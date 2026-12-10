@@ -23,10 +23,21 @@ GUARDDUTY_SHEET = "GuardDuty - all"
 OPEN_SG_CONTROLS = {"EC2.13", "EC2.14", "EC2.18", "EC2.19", "EC2.53", "EC2.54"}
 
 
+def beyond_report(source: str, action: str, fix: str) -> bool:
+    """True when the app can delete it but the report did not recommend deleting it."""
+    return bool(fix) and source == "cost" and action != "Delete"
+
+
 def fix_for(source: str, resource_type: str, action: str) -> str:
     """Name of the fix the app can carry out for an item, or "" if review only."""
-    if source == "cost" and resource_type == "EbsVolume" and action == "Delete":
+    if source == "cost" and resource_type == "EbsVolume":
         return "delete-volume"
+    # Not delete recommendations (Rightsize, MigrateToGraviton, ...): the app can
+    # still check them and, with an extra warning, delete them.
+    if source == "cost" and resource_type == "Ec2Instance":
+        return "terminate-instance"
+    if source == "cost" and resource_type == "EcsService":
+        return "delete-ecs-service"
     if source == "securityhub" and resource_type == "ec2:security-group" and action in OPEN_SG_CONTROLS:
         return "revoke-open-ingress"
     if source == "securityhub" and resource_type == "eks:cluster":
@@ -63,12 +74,14 @@ class Item:
     id: str = ""
     fix: str = ""
     actionable: bool = False
+    beyond_report: bool = False
 
     def finalize(self) -> "Item":
         key = "|".join([self.source, self.account_id, self.region, self.resource_arn, self.action])
         self.id = hashlib.sha1(key.encode()).hexdigest()[:16]
         self.fix = fix_for(self.source, self.resource_type, self.action)
         self.actionable = bool(self.fix)
+        self.beyond_report = beyond_report(self.source, self.action, self.fix)
         return self
 
     def to_dict(self) -> dict[str, Any]:
@@ -187,7 +200,7 @@ def parse_report(fp: str | BinaryIO) -> Report:
                 account_name=_s(r.get("AccountName")),
                 region=_s(r.get("Region")),
                 resource_arn=arn,
-                resource_id=_s(r.get("CurrentResource")) if _s(r.get("ResourceType")) == "EbsVolume" else _resource_id(arn),
+                resource_id=_resource_id(arn),
                 resource_type=_s(r.get("ResourceType")),
                 action=_s(r.get("ActionType")),
                 title=f"{_s(r.get('ActionType'))} {_s(r.get('ResourceType'))}",

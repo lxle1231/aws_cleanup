@@ -24,7 +24,16 @@ clean up the resources you choose, safely.
     For ECS, scale down and delete every service, stop remaining tasks,
     deregister container instances, then delete the cluster. EC2 instances and
     Auto Scaling groups behind an ECS cluster are not deleted.
-  Everything else (rightsizing, Graviton, other Security Hub controls, GuardDuty) is review only.
+  - *Cost rows that only recommend resizing* (Rightsize, MigrateToGraviton,
+    Upgrade) for EC2 instances, ECS services and EBS volumes: the app checks
+    them live (state, size, running tasks) and can terminate or delete them,
+    but only after you tick a separate "I understand, include them anyway"
+    box in the run dialog, which lists what the report actually recommended.
+    Instances have their volumes snapshotted first; instances with
+    termination protection or managed by an Auto Scaling group / EKS node
+    group are skipped. An instance listed twice (Rightsize and Graviton) is
+    handled once.
+  Other Security Hub controls and GuardDuty findings are review only.
 - **Created by**: every table has a *Created by* column, looked up from
   CloudTrail event history in the background after import (cached, so each
   resource is looked up once). CloudTrail only keeps 90 days of history, so:

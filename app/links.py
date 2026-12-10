@@ -134,6 +134,45 @@ def manual_steps(it: dict[str, Any]) -> dict[str, Any] | None:
                 f"aws ec2 revoke-security-group-ingress --region {region} --group-id {rid} --security-group-rule-ids <rule ids from above>",
             ]),
         }
+    if it.get("fix") == "terminate-instance":
+        return {
+            "title": "Find and terminate this instance yourself",
+            "steps": [
+                sign_in,
+                f"Open EC2 > Instances and search for {rid}. The link above goes straight to it.",
+                "Check it: look at Instance state, the Tags tab for a Name or owner, and the Monitoring tab for CPU and network use. "
+                "Make sure nobody still needs it. The report only recommends resizing it, not removing it.",
+                "If it belongs to an Auto Scaling group (Details tab), change or delete the group instead; otherwise it is replaced.",
+                "Storage tab: note the volumes. To keep their data, select each one and Actions > Create snapshot, and wait until Completed.",
+                "Back in Instances, select it, Instance state > Terminate (delete) instance, and confirm. "
+                "If termination protection is on, turn it off first under Actions > Instance settings.",
+            ],
+            "cli": "\n".join([
+                f"aws ec2 describe-instances --region {region} --instance-ids {rid}",
+                f"aws ec2 create-snapshots --region {region} --instance-specification InstanceId={rid} --description 'Backup before termination'",
+                f"aws ec2 terminate-instances --region {region} --instance-ids {rid}",
+            ]),
+        }
+    if it.get("fix") == "delete-ecs-service":
+        arn = it.get("resource_arn", "")
+        parts = arn.split(":", 5)[-1].split("/")
+        cluster = parts[1] if len(parts) >= 3 else "default"
+        return {
+            "title": "Find and delete this ECS service yourself",
+            "steps": [
+                sign_in,
+                f"Open Elastic Container Service > Clusters > {cluster} > Services and select {rid}. The link above goes straight to it.",
+                "Check it: the Health and Tasks tabs show what is running, and the Tags tab may name an owner. "
+                "The report only recommends giving it less CPU and memory, not removing it.",
+                "Choose Delete service, tick Force delete, and type the confirmation text.",
+                "Load balancers or target groups used by the service are not removed; check EC2 > Load Balancers afterwards.",
+            ],
+            "cli": "\n".join([
+                f"aws ecs describe-services --region {region} --cluster {cluster} --services {rid}",
+                f"aws ecs update-service --region {region} --cluster {cluster} --service {rid} --desired-count 0",
+                f"aws ecs delete-service --region {region} --cluster {cluster} --service {rid} --force",
+            ]),
+        }
     if it.get("fix") == "delete-eks-cluster":
         return {
             "title": "Find and delete this EKS cluster yourself",

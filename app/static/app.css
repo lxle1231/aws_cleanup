@@ -245,3 +245,13 @@ td.fixw .res-sub,td.fixw .ttl,td.fixw>div{max-width:100%!important;overflow:hidd
 .colmenu label{display:flex;align-items:center;gap:8px;padding:5px 2px;font-size:13px;cursor:pointer;white-space:nowrap}
 .colmenu-title{font-size:12px;font-weight:600;color:var(--ink2);margin-bottom:4px}
 .colmenu-foot{border-top:1px solid var(--line2);margin-top:6px;padding-top:8px}
+
+.beyond{border:1px solid #fca5a5;background:var(--red-50);border-radius:10px;padding:12px 14px;margin:8px 0 4px;font-size:13px;color:#7f1d1d}
+.beyond.on{border-color:#f87171}
+.beyond-head{font-weight:700;margin-bottom:4px}
+.beyond ul{margin:6px 0;padding-left:18px}
+.beyond li{margin:2px 0}
+.beyond-ok{display:flex;gap:8px;align-items:center;margin-top:8px;font-weight:600;cursor:pointer;color:#7f1d1d}
+.modal .small-table{table-layout:auto;width:100%}
+.modal .small-table td.res-sub{max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.modal .small-table .pill{margin-top:3px}

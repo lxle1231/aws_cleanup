@@ -263,3 +263,61 @@ def test_history_records_changes_and_verifies_them(env):
     assert res[sg_id]["verify_status"] == "still-exists"
     row = [h for h in client.get("/api/history").json() if h["fix"] == "revoke-open-ingress"][0]
     assert row["verify_status"] == "still-exists" and "22" in row["verify_detail"]
+
+
+def cost_row_any(arn, rid, action, rtype, rec, region="us-east-1", savings=80, cost=140):
+    return ["Existing", "2026-11-30", ACCOUNT, "sbx", region, action, rtype, arn, rid, rec, savings, cost, "owner_not_set", "r9"]
+
+
+def test_resize_only_instances_and_services_need_extra_confirmation(env):
+    client, ec2 = env
+    def run(**kw):
+        return ec2.run_instances(ImageId="ami-12c6146b", MinCount=1, MaxCount=1, Placement={"AvailabilityZone": "us-east-1a"}, **kw)["Instances"][0]["InstanceId"]
+    inst = run()
+    prot = run()
+    ec2.modify_instance_attribute(InstanceId=prot, DisableApiTermination={"Value": True})
+    asg = run(TagSpecifications=[{"ResourceType": "instance", "Tags": [{"Key": "aws:autoscaling:groupName", "Value": "web-asg"}]}])
+    ecs = boto3.client("ecs", region_name="us-east-1")
+    ecs.create_cluster(clusterName="testing")
+    ecs.register_task_definition(family="web", containerDefinitions=[{"name": "c", "image": "nginx", "memory": 128}], cpu="256", memory="512")
+    ecs.create_service(cluster="testing", serviceName="svc", taskDefinition="web", desiredCount=1)
+    arn = lambda i: f"arn:aws:ec2:us-east-1:{ACCOUNT}:instance/{i}"  # noqa: E731
+    rid = upload(client, make_report([
+        cost_row_any(arn(inst), "m5.2xlarge", "Rightsize", "Ec2Instance", "x8i.large"),
+        cost_row_any(arn(inst), "m5.2xlarge", "MigrateToGraviton", "Ec2Instance", "x8g.large"),
+        cost_row_any(arn(prot), "t3.medium", "MigrateToGraviton", "Ec2Instance", "t4g.medium"),
+        cost_row_any(arn(asg), "t3.medium", "Rightsize", "Ec2Instance", "t3.small"),
+        cost_row_any(f"arn:aws:ecs:us-east-1:{ACCOUNT}:service/testing/svc", "4096 vCPU", "Rightsize", "EcsService", "512 vCPU"),
+    ], []))
+    items = client.get(f"/api/reports/{rid}/items").json()
+    assert all(i["actionable"] and i["beyond_report"] for i in items)
+    assert {i["fix"] for i in items} == {"terminate-instance", "delete-ecs-service"}
+    ids = [i["id"] for i in items]
+
+    live = client.post(f"/api/reports/{rid}/check", json={"ids": ids}, headers=H).json()
+    by = {(i["resource_id"], i["action"]): live[i["id"]] for i in items}
+    assert by[(inst, "Rightsize")]["live"] == "ready" and by[(inst, "Rightsize")]["state"] == "running"
+    assert by[(prot, "MigrateToGraviton")]["live"] == "protected"
+    assert by[(asg, "Rightsize")]["live"] == "managed"
+    assert by[("svc", "Rightsize")]["live"] == "ready" and by[("svc", "Rightsize")]["desired"] == 1
+
+    # Without the extra confirmation, nothing beyond the report is touched.
+    job = wait_job(client, client.post(f"/api/reports/{rid}/execute", json={"ids": ids, "dry_run": False, "confirm": "DELETE"}, headers=H).json()["job_id"])
+    assert {i["status"] for i in job["items"]} == {"blocked"}
+    assert ec2.describe_instances(InstanceIds=[inst])["Reservations"][0]["Instances"][0]["State"]["Name"] == "running"
+
+    job = wait_job(client, client.post(f"/api/reports/{rid}/execute", json={
+        "ids": ids, "dry_run": False, "confirm": "DELETE", "allow_beyond_report": True}, headers=H).json()["job_id"])
+    st = {}
+    for i in job["items"]:
+        st.setdefault(i["resource_id"], set()).add(i["status"])
+    assert st == {inst: {"deleted"}, prot: {"blocked"}, asg: {"blocked"}, "svc": {"deleted"}}, job["items"]
+    assert ec2.describe_instances(InstanceIds=[inst])["Reservations"][0]["Instances"][0]["State"]["Name"] == "terminated"
+    assert ec2.describe_snapshots(Filters=[{"Name": "tag:aws-cleanup:source-instance", "Values": [inst]}])["Snapshots"]
+
+    hist = client.get("/api/history").json()
+    assert sorted(h["fix"] for h in hist) == ["delete-ecs-service", "terminate-instance"]  # one row per instance, not per finding
+    inst_row = [h for h in hist if h["fix"] == "terminate-instance"][0]
+    assert inst_row["savings"] == 140 and inst_row["snapshot_id"].startswith("snap-")
+    res = client.post("/api/history/verify", json={}, headers=H).json()
+    assert {v["verify_status"] for v in res.values()} == {"verified"}

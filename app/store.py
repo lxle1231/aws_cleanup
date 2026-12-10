@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .parser import Report
+from .parser import Report, beyond_report, fix_for
 
 _lock = threading.RLock()
 
@@ -111,6 +111,13 @@ class Store:
         out = []
         for r in rows:
             it = json.loads(r["data"])
+            # Recompute what the app can do, so reports imported by an older
+            # version pick up newly supported actions.
+            if it["resource_type"] == "EbsVolume" and not it["resource_id"].startswith("vol-"):
+                it["resource_id"] = it["resource_arn"].rsplit("/", 1)[-1]  # older imports used the volume type here
+            it["fix"] = fix_for(it["source"], it["resource_type"], it["action"])
+            it["actionable"] = bool(it["fix"])
+            it["beyond_report"] = beyond_report(it["source"], it["action"], it["fix"])
             st = states.get(it["resource_arn"]) if it.get("actionable") else None
             it["app_state"] = st["state"] if st else ""
             it["app_note"] = st["note"] if st else ""

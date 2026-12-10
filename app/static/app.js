@@ -243,7 +243,7 @@ async function importFile(file) {
 /* ---------- overview ---------- */
 function renderOverview(v) {
   const c = cost();
-  const del = c.filter((i) => i.fix === "delete-volume");
+  const del = c.filter((i) => i.fix === "delete-volume" && !i.beyond_report);
   const delOpen = del.filter((i) => !isDone(i) && i.app_state !== "kept");
   const allSavings = c.reduce((a, i) => a + i.savings, 0);
   const delSavings = delOpen.reduce((a, i) => a + i.savings, 0);
@@ -304,7 +304,7 @@ function liveCell(l, appState) {
   if (!l) return `<span class="pill">Not checked</span>`;
   const map = {
     ready: ["green", "Ready"], attached: ["amber", "Attached"], gone: ["", "Already gone"], protected: ["purple", "Protected tag"],
-    busy: ["amber", "Busy"], error: ["red", "Check failed"], clean: ["", "Already fixed"], "wrong-account": ["red", "Wrong account"],
+    busy: ["amber", "Busy"], managed: ["amber", "Auto Scaling"], error: ["red", "Check failed"], clean: ["", "Already fixed"], "wrong-account": ["red", "Wrong account"],
   };
   const [c, t] = map[l.live] || ["", l.live];
   return `<span class="pill ${c}" title="${esc(l.detail)}">${t}</span>`;
@@ -474,11 +474,12 @@ function seg(name, cur, options) { return `<div class="segmented">${options.map(
 
 /* ---------- cost ---------- */
 function renderCost(v) {
-  const f = S.filters.cost || (S.filters.cost = { scope: "actionable" });
+  const f = S.filters.cost || (S.filters.cost = { scope: "open" });
   const all = cost();
   const rows = all.filter((i) =>
-    (f.scope !== "actionable" || (i.actionable && !isDone(i))) &&
-    (f.scope !== "review" || !i.actionable) &&
+    (f.scope !== "open" || !isDone(i)) &&
+    (f.scope !== "actionable" || (i.actionable && !i.beyond_report && !isDone(i))) &&
+    (f.scope !== "beyond" || (i.beyond_report && !isDone(i))) &&
     (f.scope !== "done" || isDone(i)) &&
     (!f.region || i.region === f.region) && (!f.action || `${i.action} ${i.resource_type}` === f.action) &&
     (!f.owner || i.owner === f.owner) && creatorMatch(i, f) && (!f.live || (f.live === "none" ? !i.live && !i.app_state : (i.live?.live === f.live || i.app_state === f.live))) &&
@@ -489,19 +490,19 @@ function renderCost(v) {
     key: "cost", rows,
     selectable: (r) => r.actionable && !isDone(r) && r.app_state !== "kept",
     toolbar: `<input type="search" data-f="q" placeholder="Search volume, owner, name…  ( / )" value="${esc(f.q || "")}">
-      ${seg("scope", f.scope, [["actionable", "Can delete"], ["review", "Review only"], ["done", "Done"], ["", "All"]])}
+      ${seg("scope", f.scope, [["open", "Open"], ["actionable", "Delete recommended"], ["beyond", "Resize recommended"], ["done", "Done"], ["", "All"]])}
       <select data-f="action">${opts(uniq(all.map((i) => `${i.action} ${i.resource_type}`)), f.action, "All actions")}</select>
       <select data-f="region">${opts(uniq(all.map((i) => i.region)), f.region, "All regions")}</select>
       <select data-f="owner">${opts(uniq(all.map((i) => i.owner)), f.owner, "All owners")}</select>
       ${creatorFilter(all, f)}
       <select data-f="live">${opts(["ready", "attached", "gone", "protected", "kept", "deleted"], f.live, "Any live status").replace('Any live status</option>', 'Any live status</option><option value="none" ' + (f.live === "none" ? "selected" : "") + '>Not checked</option>')}</select>`,
     cols: [
-      { label: "Resource", sort: (r) => r.resource_id, render: (r) => `<div class="res"><span class="mono">${esc(r.resource_id)}</span>${consoleLink(r.console_url)}${r.new_this_week ? `<span class="new">NEW</span>` : ""}</div><div class="res-sub">${[r.region, r.live?.name, r.live?.size_gb ? `${r.live.size_gb} GiB ${r.live.volume_type || ""}` : ""].filter(Boolean).map(esc).join(" · ")}</div>` },
-      { label: "Recommendation", cls: "rec", sort: (r) => r.action, render: (r) => `<div>${esc(r.action)} <span class="faint">${esc(r.resource_type)}</span></div><div class="res-sub">${esc(r.recommendation)}</div>` },
+      { label: "Resource", sort: (r) => r.resource_id, render: (r) => `<div class="res"><span class="mono">${esc(r.resource_id)}</span>${consoleLink(r.console_url)}${r.new_this_week ? `<span class="new">NEW</span>` : ""}</div><div class="res-sub">${[r.region, r.live?.name, r.live?.size_gb ? `${r.live.size_gb} GiB ${r.live.volume_type || ""}` : "", r.live?.instance_type ? `${r.live.instance_type} · ${r.live.state}` : "", r.live?.running != null ? `${r.live.running}/${r.live.desired} tasks` : ""].filter(Boolean).map(esc).join(" · ")}</div>` },
+      { label: "Recommendation", cls: "rec", sort: (r) => r.action, render: (r) => `<div>${esc(r.action)} <span class="faint">${esc(r.resource_type)}</span></div><div class="res-sub">${r.beyond_report ? `${esc(r.extra?.current || "")} → ` : ""}${esc(r.recommendation)}</div>` },
       { label: "Owner", cls: "nw owner wide-only", sort: (r) => r.owner, render: ownerCell },
       creatorCol,
       { label: "First reported", cls: "nw wide-only", sort: (r) => r.first_seen, render: (r) => esc(r.first_seen) },
-      { label: "Savings/mo", cls: "num", desc: true, sort: (r) => r.savings, render: (r) => money(r.savings) },
+      { label: "Savings/mo", cls: "num", desc: true, sort: (r) => r.savings, render: (r) => `${money(r.savings)}${r.beyond_report && r.monthly_cost ? `<div class="res-sub" title="Current monthly cost: what deleting it would save">cost ${money(r.monthly_cost)}</div>` : ""}` },
       { label: "Live status", sort: (r) => r.app_state || r.live?.live || "", render: (r) => liveCell(r.live, r.app_state) },
     ],
     onRow: openDrawer,
@@ -606,8 +607,8 @@ function downloadCsv(name, rows, cols) {
 }
 
 /* ---------- cleanup history ---------- */
-const FIX_LABEL = { "delete-volume": "EBS volume deleted", "revoke-open-ingress": "Security group closed", "delete-eks-cluster": "EKS cluster deleted", "delete-ecs-cluster": "ECS cluster deleted" };
-const FIX_SHORT = { "delete-volume": "EBS volume", "revoke-open-ingress": "security group", "delete-eks-cluster": "EKS cluster", "delete-ecs-cluster": "ECS cluster" };
+const FIX_LABEL = { "terminate-instance": "EC2 instance terminated", "delete-ecs-service": "ECS service deleted", "delete-volume": "EBS volume deleted", "revoke-open-ingress": "Security group closed", "delete-eks-cluster": "EKS cluster deleted", "delete-ecs-cluster": "ECS cluster deleted" };
+const FIX_SHORT = { "terminate-instance": "EC2 instance", "delete-ecs-service": "ECS service", "delete-volume": "EBS volume", "revoke-open-ingress": "security group", "delete-eks-cluster": "EKS cluster", "delete-ecs-cluster": "ECS cluster" };
 
 function verifyCell(r) {
   const when = r.verified_at ? r.verified_at.replace("T", " ").slice(5, 16) : "";
@@ -644,7 +645,7 @@ async function renderHistory(v) {
     (!f.fix || r.fix === f.fix) && (!f.vs || (f.vs === "none" ? !r.verify_status : r.verify_status === f.vs)) &&
     matchQ(f.q, r.resource_id, r.resource_arn, r.created_by, r.owner, r.identity, r.job_id, r.region)
   ).map((r) => ({ ...r, ids: ["h" + r.id] }));
-  const saved = all.filter((r) => r.fix === "delete-volume").reduce((a, r) => a + (r.savings || 0), 0);
+  const saved = all.reduce((a, r) => a + (r.savings || 0), 0);
   const cnt = (st) => all.filter((r) => r.verify_status === st).length;
   const selected = rows.filter((r) => S.selected.has("h" + r.id));
   const kpis = `<div class="grid kpis" style="margin-bottom:16px">
@@ -670,7 +671,7 @@ async function renderHistory(v) {
       { label: "Created by", cls: "creator", sort: (r) => r.created_by || "~", render: (r) => r.created_by ? esc(r.created_by) : `<span class="faint">Unknown</span>` },
       { label: "Owner", cls: "nw owner wide-only", sort: (r) => r.owner, render: ownerCell },
       { label: "Done by", cls: "creator", sort: (r) => r.identity, render: (r) => `<span title="${esc(r.identity)}">${esc(shortIdentity(r.identity))}</span><div class="res-sub mono">Job ${esc(r.job_id)}</div>` },
-      { label: "Savings/mo", cls: "num", desc: true, sort: (r) => r.savings || 0, render: (r) => r.fix === "delete-volume" ? money(r.savings) : `<span class="faint">–</span>` },
+      { label: "Savings/mo", cls: "num", desc: true, sort: (r) => r.savings || 0, render: (r) => r.savings ? money(r.savings) : `<span class="faint">–</span>` },
       { label: "Verification", sort: (r) => r.verify_status || "", render: verifyCell },
     ],
     onRow: openHistoryDrawer,
@@ -689,6 +690,8 @@ function shortIdentity(arn) {
 function consoleUrlFor(r) {
   const reg = r.region;
   if (r.fix === "delete-volume") return `https://${reg}.console.aws.amazon.com/ec2/home?region=${reg}#VolumeDetails:volumeId=${encodeURIComponent(r.resource_id)}`;
+  if (r.fix === "terminate-instance") return `https://${reg}.console.aws.amazon.com/ec2/home?region=${reg}#InstanceDetails:instanceId=${encodeURIComponent(r.resource_id)}`;
+  if (r.fix === "delete-ecs-service") { const p = (r.resource_arn || "").split(":").slice(5).join(":").split("/"); return p.length >= 3 ? `https://${reg}.console.aws.amazon.com/ecs/v2/clusters/${encodeURIComponent(p[1])}/services/${encodeURIComponent(p[2])}?region=${reg}` : ""; }
   if (r.fix === "revoke-open-ingress") return `https://${reg}.console.aws.amazon.com/ec2/home?region=${reg}#SecurityGroup:groupId=${encodeURIComponent(r.resource_id)}`;
   if (r.fix === "delete-eks-cluster") return `https://${reg}.console.aws.amazon.com/eks/home?region=${reg}#/clusters/${encodeURIComponent(r.resource_id)}`;
   if (r.fix === "delete-ecs-cluster") return `https://${reg}.console.aws.amazon.com/ecs/v2/clusters/${encodeURIComponent(r.resource_id)}?region=${reg}`;
@@ -712,13 +715,13 @@ function openHistoryDrawer(r) {
       ${kv("Owner tag", ownerCell(r))}
       ${kv("Done by", `<span class="mono">${esc(r.identity)}</span>`)}
       ${kv("Job", `<span class="mono">${esc(r.job_id)}</span>`)}
-      ${r.fix === "delete-volume" ? kv("Savings", money(r.savings) + "/mo") : ""}
+      ${r.savings ? kv("Savings", money(r.savings) + "/mo") : ""}
       ${kv("Backup snapshot", r.snapshot_id ? `<span class="mono">${esc(r.snapshot_id)}</span>` : "")}
       ${kv("ARN", `<span class="mono">${esc(r.resource_arn)}</span>`)}
       ${r.verify_status ? kv("Last verification", `${esc(r.verify_detail)}<div class="faint">${esc((r.verified_at || "").replace("T", " ").replace("Z", " UTC"))}</div>`) : ""}
     </dl>
     ${r.restore_command ? `<h3>Restore the removed rules</h3><pre class="cmd">${esc(r.restore_command)}</pre><button class="btn sm" id="hcopy">Copy command</button>` : ""}
-    ${r.snapshot_id ? `<div class="notice info">To restore this volume, create a new volume from snapshot ${esc(r.snapshot_id)} in EC2 > Snapshots > Actions > Create volume from snapshot.</div>` : ""}
+    ${r.snapshot_id ? `<div class="notice info">To get the data back, create a new volume from snapshot ${esc(r.snapshot_id)} in EC2 > Snapshots > Actions > Create volume from snapshot.</div>` : ""}
     <div style="display:flex;gap:8px;margin-top:16px;flex-wrap:wrap">
       <button class="btn primary" id="hv1">Verify in AWS</button>
       <a class="btn" href="${esc(consoleUrlFor(r))}" target="_blank" rel="noopener">Open in AWS console ↗</a>
@@ -791,7 +794,7 @@ function openDrawer(it, group) {
       ${kv("Title", esc(it.title))}
       ${kv("Recommendation", esc(it.recommendation))}
       ${group ? kv("Failed controls", group.controls.map((c) => `<span class="chip">${esc(c)}</span>`).join("")) : it.source === "cost" ? "" : kv(it.source === "guardduty" ? "Finding type" : "Control", `<span class="mono">${esc(it.action)}</span>`)}
-      ${it.source === "cost" ? kv("Est. savings", money(it.savings) + "/mo") : ""}
+      ${it.source === "cost" ? kv("Est. savings", money(it.savings) + "/mo" + (it.beyond_report ? ` if resized<div class="faint">Current cost ${money(it.monthly_cost)}/mo, saved in full if deleted</div>` : "")) : ""}
       ${kv("Account", `${esc(it.account_name)} (${esc(it.account_id)})`)}
       ${kv("Region", esc(it.region))}
       ${kv("Owner tag", ownerCell(it))}
@@ -801,12 +804,16 @@ function openDrawer(it, group) {
       ${kv("ARN", `<span class="mono">${esc(it.resource_arn)}</span>`)}
       ${l ? kv("Live check", `${esc(l.detail || "")}<div class="faint">Checked ${esc((l.checked_at || "").replace("T", " ").replace("Z", " UTC"))}</div>`) : ""}
       ${l?.size_gb ? kv("Volume", `${l.size_gb} GiB ${esc(l.volume_type)} · ${esc(l.state)}`) : ""}
+      ${l?.instance_type ? kv("Instance", `${esc(l.instance_type)} · ${esc(l.state)}${l.launch_time ? `<div class="faint">Launched ${esc(String(l.launch_time).slice(0, 16))}</div>` : ""}`) : ""}
+      ${l?.volumes?.length ? kv("Volumes", l.volumes.map(esc).join(", ")) : ""}
+      ${l?.running != null ? kv("Service", `${l.running}/${l.desired} tasks · ${esc(l.launch_type)}${l.size ? " · " + esc(l.size) : ""}<div class="faint">Cluster ${esc(l.cluster)} · ${esc(l.task_definition)}</div>`) : ""}
       ${l?.attachments?.length ? kv("Attached to", l.attachments.map((a) => `${esc(a.instance_id)} (${esc(a.instance_state)})`).join(", ")) : ""}
       ${l?.open_rules?.length ? kv("Open rules", l.open_rules.map(esc).join("<br>")) : ""}
       ${kv("Tags", tags)}
       ${it.app_note ? kv("Note", esc(it.app_note)) : ""}
       ${it.extra?.recommendation_id ? kv("Recommendation ID", `<span class="mono">${esc(it.extra.recommendation_id)}</span>`) : ""}
     </dl>
+    ${it.beyond_report ? `<div class="notice">The report recommends <b>${esc(it.action)}</b>${it.recommendation ? ` to ${esc(it.recommendation)}` : ""}, not deletion. You can still ${it.fix === "terminate-instance" ? "terminate" : "delete"} it here; the app asks you to confirm that separately.</div>` : ""}
     ${it.description ? `<div class="desc">${esc(it.description)}</div>` : ""}
     <div style="display:flex;gap:8px;margin-top:14px;flex-wrap:wrap">
       ${it.console_url ? `<a class="btn" href="${esc(it.console_url)}" target="_blank" rel="noopener">Open in AWS console ↗</a>` : ""}
@@ -858,14 +865,17 @@ function updateSelbar() {
   const bar = $("#selbar");
   if (!its.length || !["cost", "sg", "clusters", "overview"].includes(S.view)) { bar.classList.add("hidden"); return; }
   bar.classList.remove("hidden");
-  const vols = its.filter((i) => i.fix === "delete-volume");
-  const sgs = new Set(its.filter((i) => i.fix === "revoke-open-ingress").map((i) => i.resource_arn));
+  const res = uniqueResources(its);
   const parts = [];
-  if (vols.length) parts.push(`${vols.length} volume${vols.length > 1 ? "s" : ""} · ${money(vols.reduce((a, i) => a + i.savings, 0))}/mo`);
-  if (sgs.size) parts.push(`${sgs.size} security group${sgs.size > 1 ? "s" : ""}`);
-  const cls = new Set(its.filter((i) => CLUSTER_FIXES.includes(i.fix)).map((i) => i.resource_arn));
-  if (cls.size) parts.push(`${cls.size} cluster${cls.size > 1 ? "s" : ""}`);
-  $("#sel-count").textContent = vols.length + sgs.size + cls.size;
+  const byKind = {};
+  for (const r of res) { const k = KIND[r.fix][0]; byKind[k] = (byKind[k] || 0) + 1; }
+  for (const [k, n] of Object.entries(byKind)) {
+    const fix = Object.keys(KIND).find((f) => KIND[f][0] === k);
+    parts.push(`${n} ${n > 1 ? KIND[fix][1] : k}`);
+  }
+  const value = res.reduce((a, r) => a + itemValue(r), 0);
+  if (value) parts.push(`${money(value)}/mo`);
+  $("#sel-count").textContent = res.length;
   $("#sel-sub").textContent = parts.join(" · ");
 }
 
@@ -894,67 +904,100 @@ async function setKeep(ids, keep) {
 }
 
 /* ---------- run modal ---------- */
-const runOpts = { dry_run: true, snapshot: true, detach_stopped: false, keep_web_ports: true };
+const runOpts = { dry_run: true, snapshot: true, detach_stopped: false, keep_web_ports: true, allow_beyond_report: false };
 
 async function openRun(ids) {
   ids = ids || [...S.selected];
   const its = ids.map((id) => S.byId.get(id)).filter(Boolean);
   if (!its.length) return;
+  runOpts.allow_beyond_report = false;  // ask again every time
   $("#modal").classList.remove("hidden");
   $("#modal-body").innerHTML = `<div class="modal-head"><h2>Checking ${its.length} item(s) in AWS…</h2></div><div class="modal-body"><div class="progress"><div style="width:40%"></div></div></div>`;
   try { await checkLive(ids); } catch { /* shown in table */ }
   drawRun(ids);
 }
 
+const KIND = {
+  "delete-volume": ["volume", "volumes", "Volumes to delete"],
+  "terminate-instance": ["instance", "instances", "Instances to terminate"],
+  "delete-ecs-service": ["ECS service", "ECS services", "ECS services to delete"],
+  "revoke-open-ingress": ["security group", "security groups", "Security groups to close"],
+  "delete-eks-cluster": ["cluster", "clusters", "Clusters to delete"],
+  "delete-ecs-cluster": ["cluster", "clusters", "Clusters to delete"],
+};
+const FIX_ORDER = ["delete-volume", "terminate-instance", "delete-ecs-service", "revoke-open-ingress", "delete-eks-cluster", "delete-ecs-cluster"];
+// Monthly amount saved by removing it: the report's savings for delete recommendations,
+// the full current monthly cost for resources the report only suggests resizing.
+const itemValue = (i) => (i.beyond_report ? i.monthly_cost || 0 : i.savings || 0);
+
+/* One row per resource: an instance can appear twice (Rightsize and MigrateToGraviton). */
+function uniqueResources(its) {
+  const m = new Map();
+  for (const i of its) {
+    const k = i.fix + "|" + i.region + "|" + i.resource_arn;
+    if (!m.has(k)) m.set(k, { ...i, recs: [] });
+    m.get(k).recs.push(`${i.action}${i.recommendation ? " to " + i.recommendation : ""}`);
+  }
+  return [...m.values()].sort((x, y) => FIX_ORDER.indexOf(x.fix) - FIX_ORDER.indexOf(y.fix));
+}
+
 function drawRun(ids) {
   const its = ids.map((id) => S.byId.get(id)).filter(Boolean);
-  const vols = its.filter((i) => i.fix === "delete-volume");
-  const sgMap = new Map();
-  its.filter((i) => i.fix === "revoke-open-ingress").forEach((i) => sgMap.set(i.resource_arn, i));
-  const sgs = [...sgMap.values()];
-  const clMap = new Map();
-  its.filter((i) => CLUSTER_FIXES.includes(i.fix)).forEach((i) => clMap.set(i.resource_arn, i));
-  const cls = [...clMap.values()];
-  const rowsFor = [...vols, ...sgs, ...cls];
+  const rowsFor = uniqueResources(its);
+  const status = (i) => i.live?.live || "unknown";
+  const vols = rowsFor.filter((i) => i.fix === "delete-volume");
+  const insts = rowsFor.filter((i) => i.fix === "terminate-instance");
+  const sgs = rowsFor.filter((i) => i.fix === "revoke-open-ingress");
+  const cls = rowsFor.filter((i) => CLUSTER_FIXES.includes(i.fix));
+  const svcs = rowsFor.filter((i) => i.fix === "delete-ecs-service");
+  const beyond = rowsFor.filter((i) => i.beyond_report);
   const changeText = (i) => i.fix === "delete-volume" ? (runOpts.snapshot ? "Snapshot, then delete" : "Delete") + (status(i) === "attached" ? " (detach first)" : "")
+    : i.fix === "terminate-instance" ? (runOpts.snapshot ? "Snapshot volumes, then terminate" : "Terminate")
+    : i.fix === "delete-ecs-service" ? "Scale to 0, then delete service"
     : i.fix === "revoke-open-ingress" ? "Remove open inbound rules"
     : i.fix === "delete-eks-cluster" ? `Delete ${(i.live?.nodegroups || []).length} node group(s)${(i.live?.fargate_profiles || []).length ? ` and ${i.live.fargate_profiles.length} Fargate profile(s)` : ""}, then the EKS cluster`
     : `Delete ${(i.live?.services || []).length} service(s), then the ECS cluster`;
-  const status = (i) => i.live?.live || "unknown";
-  const willAct = (i) => status(i) === "ready" || (status(i) === "attached" && runOpts.detach_stopped && i.live?.attachments?.[0]?.instance_state === "stopped");
+  const okState = (i) => status(i) === "ready" || (status(i) === "attached" && runOpts.detach_stopped && i.live?.attachments?.[0]?.instance_state === "stopped");
+  const willAct = (i) => okState(i) && (!i.beyond_report || runOpts.allow_beyond_report);
   const acting = rowsFor.filter(willAct);
   const skipped = rowsFor.length - acting.length;
-  const savings = acting.filter((i) => i.fix === "delete-volume").reduce((a, i) => a + i.savings, 0);
+  const savings = acting.reduce((a, i) => a + itemValue(i), 0);
   const attached = vols.filter((i) => status(i) === "attached");
   const dry = runOpts.dry_run;
   const opt = (k, t, d, show = true) => show ? `<label class="opt ${runOpts[k] ? "on" : ""}"><input type="checkbox" data-o="${k}" ${runOpts[k] ? "checked" : ""}><div><div class="t">${t}</div><div class="d">${d}</div></div></label>` : "";
+  const box = (list, fix) => list.length ? `<div class="s"><div class="v">${acting.filter((i) => list.includes(i)).length} <span class="of">of ${list.length}</span></div><div class="l">${KIND[fix][2]}</div></div>` : "";
 
   $("#modal-body").innerHTML = `
     <div class="modal-head"><h2>${dry ? "Dry run" : "Run"}: ${acting.length} change${acting.length === 1 ? "" : "s"}</h2>
       <div class="muted" style="margin-top:4px">Signed in as <span class="mono">${esc(S.identity?.arn || "unknown")}</span></div></div>
     <div class="modal-body">
       <div class="summary">
-        ${vols.length ? `<div class="s"><div class="v">${acting.filter((i) => i.fix === "delete-volume").length} <span class="of">of ${vols.length}</span></div><div class="l">Volumes to delete</div></div>` : ""}
-        ${sgs.length ? `<div class="s"><div class="v">${acting.filter((i) => i.fix === "revoke-open-ingress").length} <span class="of">of ${sgs.length}</span></div><div class="l">Security groups to close</div></div>` : ""}
-        ${cls.length ? `<div class="s"><div class="v">${acting.filter((i) => CLUSTER_FIXES.includes(i.fix)).length} <span class="of">of ${cls.length}</span></div><div class="l">Clusters to delete</div></div>` : ""}
-        ${vols.length ? `<div class="s"><div class="v">${money(savings)}</div><div class="l">Monthly savings</div></div>` : ""}
+        ${box(vols, "delete-volume")}${box(insts, "terminate-instance")}${box(svcs, "delete-ecs-service")}${box(sgs, "revoke-open-ingress")}${box(cls, "delete-eks-cluster")}
+        ${savings ? `<div class="s"><div class="v">${money(savings)}</div><div class="l">Monthly savings (est.)</div></div>` : ""}
         <div class="s"><div class="v">${skipped}</div><div class="l">Skipped (see status)</div></div>
       </div>
       <div class="dry ${dry ? "" : "real"}">
-        <div><b>${dry ? "Dry run is on" : "Dry run is off: this will change AWS"}</b><div class="muted" style="font-size:12.5px">${dry ? "AWS checks permissions and state for every step. Nothing is changed." : "Snapshots are created, volumes deleted and rules removed for real."}</div></div>
+        <div><b>${dry ? "Dry run is on" : "Dry run is off: this will change AWS"}</b><div class="muted" style="font-size:12.5px">${dry ? "AWS checks permissions and state for every step. Nothing is changed." : "Every listed change is carried out for real."}</div></div>
         <label class="switch" title="Dry run"><input type="checkbox" id="o-dry" ${dry ? "checked" : ""}><span></span></label>
       </div>
+      ${beyond.length ? `<div class="beyond ${runOpts.allow_beyond_report ? "on" : ""}">
+        <div class="beyond-head">⚠ ${beyond.length} selected ${beyond.length === 1 ? "resource is" : "resources are"} not recommended for deletion</div>
+        <div class="beyond-body">CloudOps recommended resizing ${beyond.length === 1 ? "this" : "these"}, not removing ${beyond.length === 1 ? "it" : "them"}:
+          <ul>${beyond.map((i) => `<li><span class="mono">${esc(i.resource_id)}</span>: ${esc(i.recs.join("; "))}${i.monthly_cost ? ` (costs about ${money(i.monthly_cost)}/mo)` : ""}</li>`).join("")}</ul>
+          Terminating an instance or deleting a service stops whatever runs on it and cannot be undone. Check with the owner or creator first.</div>
+        <label class="beyond-ok"><input type="checkbox" data-o="allow_beyond_report" ${runOpts.allow_beyond_report ? "checked" : ""}> I understand. Include ${beyond.length === 1 ? "it" : "them"} anyway.</label>
+      </div>` : ""}
       <div class="opts">
-        ${opt("snapshot", "Snapshot volumes before deleting", "Recommended by the report. The volume is only deleted after its snapshot completes.", vols.length)}
+        ${opt("snapshot", "Snapshot volumes first", "Volumes, and the volumes of instances being terminated, are snapshotted. Nothing is removed until the snapshots complete.", vols.length || insts.length)}
         ${opt("detach_stopped", "Detach from stopped instances", `${attached.length} selected volume(s) are attached. Only volumes on stopped instances are detached; running ones are always skipped.`, attached.length)}
         ${opt("keep_web_ports", "Leave ports 80 and 443 open", "Public web traffic rules are kept. Turn off to remove every internet-open inbound rule.", sgs.length)}
       </div>
-      ${!runOpts.snapshot && vols.length ? `<div class="notice">Without a snapshot, deleted volume data cannot be recovered.</div>` : ""}
-      ${cls.length ? `<div class="notice">Cluster deletion cannot be undone and has no snapshot. EKS and ECS have no AWS dry run, so a dry run here shows the plan without checking permissions. Deleting an EKS cluster usually takes 10 to 20 minutes.</div>` : ""}
-      ${!acting.length ? `<div class="notice info">Nothing to change: every selected resource is already gone, attached, protected or could not be checked. See Live status below.</div>` : ""}
+      ${!runOpts.snapshot && (vols.length || insts.length) ? `<div class="notice">Without snapshots, deleted volume data cannot be recovered.</div>` : ""}
+      ${cls.length || svcs.length ? `<div class="notice">Deleting ${cls.length ? "clusters" : ""}${cls.length && svcs.length ? " and " : ""}${svcs.length ? "ECS services" : ""} cannot be undone. EKS and ECS have no AWS dry run, so a dry run here shows the plan without checking permissions.${cls.length ? " Deleting an EKS cluster usually takes 10 to 20 minutes." : ""}</div>` : ""}
+      ${!acting.length ? `<div class="notice info">Nothing to change${beyond.length && !runOpts.allow_beyond_report ? " yet: tick the box above to include resources the report only recommends resizing, or" : ":"} every other selected resource is already gone, attached, protected or could not be checked. See Live status below.</div>` : ""}
       ${S.identity && !S.identity.ok ? `<div class="notice">You are not signed in to AWS: ${esc(S.identity.error || "")}</div>` : ""}
       <table class="small-table"><thead><tr><th>Resource</th><th>Change</th><th>Region</th><th>Live status</th><th>Detail</th></tr></thead><tbody>
-        ${rowsFor.map((i) => `<tr class="${willAct(i) ? "" : "dim"}"><td class="mono">${esc(i.resource_id)}</td><td>${esc(changeText(i))}</td><td>${esc(i.region)}</td><td>${liveCell(i.live, i.app_state)}</td><td class="res-sub" title="${esc(i.live?.detail || "")}">${esc(i.live?.detail || "")}</td></tr>`).join("")}
+        ${rowsFor.map((i) => `<tr class="${willAct(i) ? "" : "dim"}"><td><span class="mono">${esc(i.resource_id)}</span>${i.beyond_report ? `<div><span class="pill amber" title="${esc(i.recs.join("; "))}">Not a delete recommendation</span></div>` : ""}</td><td>${esc(changeText(i))}</td><td class="nw">${esc(i.region)}</td><td>${liveCell(i.live, i.app_state)}</td><td class="res-sub" title="${esc(i.live?.detail || "")}">${esc(i.live?.detail || "")}</td></tr>`).join("")}
       </tbody></table>
     </div>
     <div class="modal-foot">
@@ -971,7 +1014,7 @@ function drawRun(ids) {
   const btn = $("#m-run");
   const confirmEl = $("#m-confirm");
   if (confirmEl) { confirmEl.oninput = () => (btn.disabled = !(acting.length && confirmEl.value.trim().toUpperCase() === "DELETE")); confirmEl.focus(); }
-  const runIds = acting.flatMap((i) => i.fix !== "delete-volume" ? its.filter((x) => x.resource_arn === i.resource_arn).map((x) => x.id) : [i.id]);
+  const runIds = acting.flatMap((i) => its.filter((x) => x.fix === i.fix && x.region === i.region && x.resource_arn === i.resource_arn).map((x) => x.id));
   btn.onclick = () => startJob(runIds, ids, confirmEl?.value.trim().toUpperCase() || "");
 }
 

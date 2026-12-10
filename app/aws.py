@@ -17,7 +17,7 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError, NoCredentialsError, TokenRetrievalError
 
-from . import clusters
+from . import clusters, compute
 from .store import Store, now
 
 PROTECT_TAGS = {"donotdelete", "do-not-delete", "do_not_delete", "protected", "aws-cleanup:keep", "keep"}
@@ -248,6 +248,15 @@ def check_items(aws: "Aws", items: list[dict[str, Any]]) -> dict[str, dict[str, 
     if sgs:
         out.update(check_security_groups(aws, sgs))
     for i in items:
+        if i.get("fix") in ("terminate-instance", "delete-ecs-service"):
+            try:
+                if i["fix"] == "terminate-instance":
+                    info = compute.instance_inspect(aws.ec2(i["region"]), i["resource_id"])
+                else:
+                    info = compute.service_inspect(aws.client("ecs", i["region"]), *compute.service_parts(i["resource_arn"], i["resource_id"]))
+            except Exception as exc:  # noqa: BLE001
+                info = {"live": "error", "detail": _err(exc)}
+            out[i["id"]] = {**info, "checked_at": now()}
         if i.get("fix") in ("delete-eks-cluster", "delete-ecs-cluster"):
             try:
                 if i["fix"] == "delete-eks-cluster":
@@ -327,6 +336,8 @@ class Jobs:
                     status, detail = self._revoke_open_ingress(it, job, ident, log)
                 elif it.get("fix") in ("delete-eks-cluster", "delete-ecs-cluster"):
                     status, detail = self._delete_cluster(it, job, ident, log)
+                elif it.get("fix") in ("terminate-instance", "delete-ecs-service"):
+                    status, detail = self._delete_compute(it, job, ident, log)
                 else:
                     status, detail = "blocked", "Not a supported action"
                     log(it, "preflight", "blocked", detail)
@@ -345,7 +356,8 @@ class Jobs:
                     job_id=job["id"], report_id=job["report_id"], identity=ident.get("arn", ""),
                     account_id=it["account_id"], account_name=it.get("account_name", ""), region=it["region"],
                     resource_arn=it["resource_arn"], resource_id=it["resource_id"], fix=it.get("fix"),
-                    result=status, detail=detail, savings=it.get("savings") or 0, snapshot_id=snap,
+                    result=status, detail=detail,
+                    savings=(it.get("monthly_cost") if it.get("beyond_report") else it.get("savings")) or 0, snapshot_id=snap,
                     restore_command=restore, created_by=cb.get("user", ""), owner=it.get("owner", ""))
 
         with ThreadPoolExecutor(max_workers=int(job["opts"].get("parallel", 6))) as pool:
@@ -367,6 +379,10 @@ class Jobs:
         blocked = self._guard(it, ident, log)
         if blocked:
             return blocked
+        if it.get("beyond_report") and not opts.get("allow_beyond_report"):
+            msg = "Not a delete recommendation; confirm deleting beyond the report to include it"
+            log(it, "preflight", "blocked", msg)
+            return "blocked", msg
 
         # 2. Fresh live check right before acting.
         info = self.aws.check_volumes([it])[it["id"]]
@@ -449,6 +465,28 @@ class Jobs:
             log(it, "preflight", "blocked", "Marked as keep")
             return "blocked", "Marked as keep"
         return None
+
+    def _delete_compute(self, it: dict, job: dict, ident: dict, log: Callable) -> tuple[str, str]:
+        blocked = self._guard(it, ident, log)
+        if blocked:
+            return blocked
+        if it.get("beyond_report") and not job["opts"].get("allow_beyond_report"):
+            msg = "Not a delete recommendation; confirm deleting beyond the report to include it"
+            log(it, "preflight", "blocked", msg)
+            return "blocked", msg
+        step = lambda action, result, detail="": log(it, action, result, detail)  # noqa: E731
+        if it["fix"] == "terminate-instance":
+            status, detail, snaps = compute.instance_terminate(
+                self.aws.ec2(it["region"]), it["resource_id"], job["dry_run"], bool(job["opts"].get("snapshot", True)),
+                job["id"], step, self._call)
+            if snaps:
+                with self._lock:
+                    for p in job["items"]:
+                        if p["id"] == it["id"]:
+                            p["snapshot_id"] = ", ".join(snaps)
+            return status, detail
+        cluster, name = compute.service_parts(it["resource_arn"], it["resource_id"])
+        return compute.service_delete(self.aws.client("ecs", it["region"]), cluster, name, job["dry_run"], step)
 
     def _delete_cluster(self, it: dict, job: dict, ident: dict, log: Callable) -> tuple[str, str]:
         blocked = self._guard(it, ident, log)
@@ -535,6 +573,12 @@ def verify_change(aws: Aws, ch: dict[str, Any]) -> tuple[str, str]:
             if info["live"] == "ready":
                 return "still-exists", "Internet-open rules are back: " + "; ".join(info["open_rules"])
             return "error", info.get("detail", "")
+        if fix == "terminate-instance":
+            info = compute.instance_inspect(aws.ec2(region), rid)
+            return ("verified", "Instance is terminated") if info["live"] == "gone" else ("still-exists", f"Instance still exists ({info.get('state')})")
+        if fix == "delete-ecs-service":
+            info = compute.service_inspect(aws.client("ecs", region), *compute.service_parts(ch["resource_arn"], rid))
+            return ("verified", "Service is gone") if info["live"] == "gone" else ("still-exists", f"Service still exists ({info.get('state')})")
         if fix == "delete-eks-cluster":
             info = clusters.eks_inspect(aws.client("eks", region), rid)
             return ("verified", "Cluster is gone") if info["live"] == "gone" else ("still-exists", f"Cluster still exists ({info.get('state')})")
