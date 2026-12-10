@@ -36,7 +36,15 @@ clean up the resources you choose, safely.
   AWS console (↗) and to its CloudTrail history. For resources the app can
   delete or fix, the details panel lists step-by-step console instructions and
   the equivalent AWS CLI commands, so you can inspect and delete it yourself.
-- **Audit**: every check, dry run and change is logged with time, AWS identity,
+- **Cleanup history**: a page listing everything deleted or fixed, with when,
+  who ran it, who created the resource, savings, backup snapshot and restore
+  command. **Verify in AWS** (all or selected) checks that each deleted resource
+  is really gone, or that a closed security group has not been reopened, and
+  flags anything that came back.
+- **Adjustable columns**: drag a column's right edge to resize it (double-click
+  to reset), and use **Columns** to show or hide columns. Your layout is
+  remembered in the browser.
+- **Audit**: every dry run and change is logged with time, AWS identity,
   resource and result. Export it as CSV from the Activity log.
 
 ## Safety rails

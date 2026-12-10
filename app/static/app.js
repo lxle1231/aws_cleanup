@@ -186,6 +186,7 @@ const TITLES = {
   sg: ["Open security groups", "Security groups Security Hub flags as open to the internet. The fix removes 0.0.0.0/0 and ::/0 inbound rules."],
   securityhub: ["Security Hub", "All failed controls in the report, for review."],
   guardduty: ["GuardDuty", "Threat findings in the report, for review."],
+  history: ["Cleanup history", "Everything deleted or fixed from this app. Verify in AWS to confirm each one is still gone."],
   activity: ["Activity log", "Every dry run and change made from this app, step by step."],
   reports: ["Imported reports", "Each weekly import is kept so you can compare and go back."],
 };
@@ -203,8 +204,8 @@ function render() {
   $("#title").textContent = t;
   $("#subtitle").textContent = sub;
   const v = $("#view");
-  if (!S.reports.length && !["activity"].includes(S.view)) { renderImport(v); updateSelbar(); return; }
-  ({ overview: renderOverview, cost: renderCost, sg: renderSg, clusters: renderClusters, securityhub: renderSh, guardduty: renderGd, activity: renderActivity, reports: renderReports }[S.view] || renderOverview)(v);
+  if (!S.reports.length && !["activity", "history"].includes(S.view)) { renderImport(v); updateSelbar(); return; }
+  ({ overview: renderOverview, cost: renderCost, sg: renderSg, clusters: renderClusters, securityhub: renderSh, guardduty: renderGd, history: renderHistory, activity: renderActivity, reports: renderReports }[S.view] || renderOverview)(v);
   updateSelbar();
 }
 
@@ -337,43 +338,94 @@ const creatorMatch = (i, f) => !f.creator || creatorText(i.created_by) === f.cre
 function uniq(arr) { return [...new Set(arr.filter(Boolean))].sort(); }
 function opts(values, cur, all) { return `<option value="">${all}</option>` + values.map((v) => `<option ${v === cur ? "selected" : ""} value="${esc(v)}">${esc(v)}</option>`).join(""); }
 
-function table(v, { key, rows, cols, selectable, toolbar, onRow, emptyText }) {
-  const sort = S.sort[key] || (S.sort[key] = defaultSort(key, cols));
-  if (sort.col != null) {
-    const col = cols[sort.col];
-    rows = [...rows].sort((a, b) => { const x = col.sort(a), y = col.sort(b); return (x < y ? -1 : x > y ? 1 : 0) * (sort.dir || 1); });
-  }
+/* Column preferences (widths and hidden columns) are kept in the browser. */
+const PREF_KEY = "aws-cleanup-columns";
+const prefs = (() => { try { return JSON.parse(localStorage.getItem(PREF_KEY)) || {}; } catch { return {}; } })();
+function colPref(key) { return (prefs[key] = prefs[key] || { w: {}, hide: [] }); }
+function savePrefs() { try { localStorage.setItem(PREF_KEY, JSON.stringify(prefs)); } catch { /* private mode */ } }
+const widthStyle = (w) => (w ? ` style="width:${w}px;min-width:${w}px;max-width:${w}px"` : "");
+
+function table(v, { key, rows, cols: allCols, selectable, toolbar, onRow, emptyText }) {
+  const pref = colPref(key);
+  const cols = allCols.filter((c) => !pref.hide.includes(c.label));
+  const sort = S.sort[key] || (S.sort[key] = defaultSort(key, allCols));
+  const sortCol = allCols.find((c) => c.label === sort.label && c.sort);
+  if (sortCol) rows = [...rows].sort((a, b) => { const x = sortCol.sort(a), y = sortCol.sort(b); return (x < y ? -1 : x > y ? 1 : 0) * (sort.dir || 1); });
   const pages = Math.max(1, Math.ceil(rows.length / PAGE));
   const page = Math.min(S.page[key] || 0, pages - 1);
   const shown = rows.slice(page * PAGE, page * PAGE + PAGE);
   const selRows = selectable ? rows.filter(selectable) : [];
   const allSel = selRows.length && selRows.every((r) => r.ids.every((id) => S.selected.has(id)));
+  const cell = (c, i) => `class="${c.cls || ""} ${pref.w[c.label] ? "fixw" : ""}" data-c="${i}"${widthStyle(pref.w[c.label])}`;
 
   v.innerHTML = `
-    <div class="toolbar">${toolbar}<span class="spacer"></span><span class="count">${rows.length.toLocaleString()} rows</span></div>
+    <div class="toolbar">${toolbar}<span class="spacer"></span><span class="count">${rows.length.toLocaleString()} rows</span>
+      <div class="colmenu-wrap"><button class="btn" id="colbtn" title="Show, hide or reset columns">Columns</button>
+        <div class="colmenu hidden" id="colmenu">
+          <div class="colmenu-title">Show columns</div>
+          ${allCols.map((c) => `<label><input type="checkbox" data-col="${esc(c.label)}" ${pref.hide.includes(c.label) ? "" : "checked"}> ${esc(c.label)}</label>`).join("")}
+          <div class="colmenu-foot"><button class="btn sm ghost" id="colreset">Reset widths and columns</button></div>
+          <div class="faint" style="font-size:12px;padding:4px 2px 0">Drag a column's right edge to resize it.</div>
+        </div></div>
+    </div>
     <div class="tablewrap"><table>
       <thead><tr>${selectable ? `<th class="cb"><input type="checkbox" id="selall" ${allSel ? "checked" : ""} ${selRows.length ? "" : "disabled"} title="Select all ${selRows.length} actionable rows matching the filters"></th>` : ""}
-      ${cols.map((c, i) => `<th class="${c.sort ? "sortable" : ""} ${c.cls || ""}" data-i="${i}">${c.label}${sort.col === i ? `<span class="arrow">${sort.dir > 0 ? "▲" : "▼"}</span>` : ""}</th>`).join("")}</tr></thead>
+      ${cols.map((c, i) => `<th ${cell(c, i).replace('class="', `class="${c.sort ? "sortable " : ""}`)} data-l="${esc(c.label)}"><span class="thl">${c.label}${sort.label === c.label ? `<span class="arrow">${sort.dir > 0 ? "▲" : "▼"}</span>` : ""}</span><span class="rs" title="Drag to resize"></span></th>`).join("")}</tr></thead>
       <tbody>${shown.map((r, idx) => {
         const can = selectable && selectable(r);
-        const sel = r.ids && r.ids.every((id) => S.selected.has(id));
-        return `<tr data-idx="${idx}" class="${sel ? "sel" : ""} ${r.dim ? "dim" : ""}">${selectable ? `<td class="cb"><input type="checkbox" ${sel ? "checked" : ""} ${can ? "" : `disabled title="${esc(r.why || "Review only")}"`}></td>` : ""}${cols.map((c) => `<td class="${c.cls || ""}">${c.render(r)}</td>`).join("")}</tr>`;
+        const sel = r.ids && r.ids.length && r.ids.every((id) => S.selected.has(id));
+        return `<tr data-idx="${idx}" class="${sel ? "sel" : ""} ${r.dim ? "dim" : ""}">${selectable ? `<td class="cb"><input type="checkbox" ${sel ? "checked" : ""} ${can ? "" : `disabled title="${esc(r.why || "Review only")}"`}></td>` : ""}${cols.map((c, i) => `<td ${cell(c, i)}>${c.render(r)}</td>`).join("")}</tr>`;
       }).join("") || `<tr><td colspan="${cols.length + 1}" class="empty">${emptyText || "Nothing matches these filters."}</td></tr>`}</tbody>
     </table>
     ${pages > 1 ? `<div class="pager">Page ${page + 1} of ${pages}<button class="btn sm" id="pprev" ${page ? "" : "disabled"}>Previous</button><button class="btn sm" id="pnext" ${page < pages - 1 ? "" : "disabled"}>Next</button></div>` : ""}
     </div>`;
 
-  $$("th.sortable", v).forEach((th) => (th.onclick = () => {
-    const i = +th.dataset.i;
-    S.sort[key] = { col: i, dir: sort.col === i ? -(sort.dir || 1) : (cols[i].desc ? -1 : 1) };
+  $$("th.sortable", v).forEach((th) => (th.onclick = (e) => {
+    if (e.target.classList.contains("rs") || S._resized) { S._resized = false; return; }
+    const label = th.dataset.l;
+    const c = allCols.find((x) => x.label === label);
+    S.sort[key] = { label, dir: sort.label === label ? -(sort.dir || 1) : (c.desc ? -1 : 1) };
     render();
   }));
+  // column resize
+  $$("th .rs", v).forEach((h) => (h.onmousedown = (e) => {
+    e.preventDefault(); e.stopPropagation();
+    const th = h.parentElement, ci = th.dataset.c, label = th.dataset.l;
+    const x0 = e.clientX, w0 = th.getBoundingClientRect().width;
+    const cells = $$(`[data-c="${ci}"]`, v);
+    document.body.classList.add("resizing");
+    const move = (ev) => {
+      const w = Math.max(60, Math.round(w0 + ev.clientX - x0));
+      cells.forEach((el) => { el.style.width = el.style.minWidth = el.style.maxWidth = w + "px"; el.classList.add("fixw"); });
+      pref.w[label] = w;
+    };
+    const up = () => {
+      document.removeEventListener("mousemove", move); document.removeEventListener("mouseup", up);
+      document.body.classList.remove("resizing");
+      S._resized = true; setTimeout(() => (S._resized = false), 50);
+      savePrefs();
+    };
+    document.addEventListener("mousemove", move); document.addEventListener("mouseup", up);
+  }));
+  $$("th .rs", v).forEach((h) => (h.ondblclick = (e) => { e.stopPropagation(); delete pref.w[h.parentElement.dataset.l]; savePrefs(); render(); }));
+  // column menu
+  $("#colbtn", v).onclick = (e) => { e.stopPropagation(); $("#colmenu", v).classList.toggle("hidden"); };
+  $("#colmenu", v).onclick = (e) => e.stopPropagation();
+  $$("[data-col]", v).forEach((cb) => (cb.onchange = () => {
+    const l = cb.dataset.col;
+    pref.hide = cb.checked ? pref.hide.filter((x) => x !== l) : [...pref.hide, l];
+    if (allCols.length - pref.hide.length < 1) pref.hide = pref.hide.filter((x) => x !== l);
+    savePrefs(); render(); $("#colmenu").classList.remove("hidden");
+  }));
+  $("#colreset", v).onclick = () => { prefs[key] = { w: {}, hide: [] }; savePrefs(); render(); };
+
   if ($("#pprev", v)) { $("#pprev", v).onclick = () => { S.page[key] = page - 1; render(); }; $("#pnext", v).onclick = () => { S.page[key] = page + 1; render(); }; }
   const selall = $("#selall", v);
   if (selall) selall.onchange = () => { for (const r of selRows) for (const id of r.ids) selall.checked ? S.selected.add(id) : S.selected.delete(id); render(); };
   $$("tbody tr[data-idx]", v).forEach((tr) => {
     const r = shown[+tr.dataset.idx];
     tr.onclick = (e) => {
+      if (e.target.closest("a")) return;
       const cb = e.target.closest("td.cb");
       if (cb) {
         if (!selectable || !selectable(r)) return;
@@ -396,11 +448,12 @@ function table(v, { key, rows, cols, selectable, toolbar, onRow, emptyText }) {
   const q = $("input[type=search]", v);
   if (q && S._focusSearch) { q.focus(); q.setSelectionRange(q.value.length, q.value.length); S._focusSearch = false; }
 }
+document.addEventListener("click", () => $("#colmenu")?.classList.add("hidden"));
 
 function defaultSort(key, cols) {
-  const want = { cost: "Savings/mo", sg: "Severity", securityhub: "Severity", guardduty: "Severity", activity: "Time (UTC)" }[key];
-  const i = cols.findIndex((c) => c.label === want);
-  return i < 0 ? {} : { col: i, dir: cols[i].desc ? -1 : 1 };
+  const want = { cost: "Savings/mo", sg: "Severity", clusters: "Severity", securityhub: "Severity", guardduty: "Severity", activity: "Time (UTC)", history: "When (UTC)" }[key];
+  const c = cols.find((x) => x.label === want);
+  return c ? { label: c.label, dir: c.desc ? -1 : 1 } : {};
 }
 
 function bindFilters(v, key) {
@@ -550,6 +603,133 @@ function downloadCsv(name, rows, cols) {
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob([text], { type: "text/csv" }));
   a.download = name; a.click();
+}
+
+/* ---------- cleanup history ---------- */
+const FIX_LABEL = { "delete-volume": "EBS volume deleted", "revoke-open-ingress": "Security group closed", "delete-eks-cluster": "EKS cluster deleted", "delete-ecs-cluster": "ECS cluster deleted" };
+const FIX_SHORT = { "delete-volume": "EBS volume", "revoke-open-ingress": "security group", "delete-eks-cluster": "EKS cluster", "delete-ecs-cluster": "ECS cluster" };
+
+function verifyCell(r) {
+  const when = r.verified_at ? r.verified_at.replace("T", " ").slice(5, 16) : "";
+  const m = { verified: ["green", "Verified gone"], "still-exists": ["red", "Still exists"], error: ["amber", "Check failed"] };
+  if (r.fix === "revoke-open-ingress") m.verified = ["green", "Verified closed"], m["still-exists"] = ["red", "Open again"];
+  const [c, t] = m[r.verify_status] || ["", "Not verified"];
+  return `<span class="pill ${c}" title="${esc(r.verify_detail || "")}">${t}</span>${when ? `<div class="res-sub">${esc(when)}</div>` : ""}`;
+}
+
+async function loadHistory() {
+  try { S.history = await api("/api/history"); } catch (e) { S.history = []; toast(e.message, "err"); }
+  $("#b-hist").textContent = S.history.length || "";
+  return S.history;
+}
+
+async function verifyHistory(ids) {
+  const btn = $("#hverify");
+  if (btn) { btn.disabled = true; btn.innerHTML = `<i class="spin"></i> Verifying…`; }
+  try {
+    const res = await api("/api/history/verify", { method: "POST", body: { ids } });
+    const vals = Object.values(res);
+    const n = (s) => vals.filter((x) => x.verify_status === s).length;
+    toast(`Checked ${vals.length} in AWS: ${n("verified")} confirmed, ${n("still-exists")} still there${n("error") ? `, ${n("error")} failed` : ""}${n("skipped") ? `, ${n("skipped")} in another account` : ""}`, n("still-exists") || n("error") ? "err" : "ok");
+  } catch (e) { toast(e.message, "err"); }
+  await loadHistory();
+  if (S.view === "history") render();
+}
+
+async function renderHistory(v) {
+  if (!S.history) { v.innerHTML = `<div class="empty">Loading…</div>`; await loadHistory(); if (S.view !== "history") return; }
+  const all = S.history;
+  const f = S.filters.history || (S.filters.history = {});
+  const rows = all.filter((r) =>
+    (!f.fix || r.fix === f.fix) && (!f.vs || (f.vs === "none" ? !r.verify_status : r.verify_status === f.vs)) &&
+    matchQ(f.q, r.resource_id, r.resource_arn, r.created_by, r.owner, r.identity, r.job_id, r.region)
+  ).map((r) => ({ ...r, ids: ["h" + r.id] }));
+  const saved = all.filter((r) => r.fix === "delete-volume").reduce((a, r) => a + (r.savings || 0), 0);
+  const cnt = (st) => all.filter((r) => r.verify_status === st).length;
+  const selected = rows.filter((r) => S.selected.has("h" + r.id));
+  const kpis = `<div class="grid kpis" style="margin-bottom:16px">
+    <div class="card pad kpi"><div class="label">Resources cleaned up</div><div class="value">${all.length}</div><div class="sub">${Object.entries(FIX_SHORT).map(([k, l]) => [l, all.filter((r) => r.fix === k).length]).filter(([, n]) => n).map(([l, n]) => `${n} ${n > 1 ? l + "s" : l}`).join(" · ") || "Nothing yet"}</div></div>
+    <div class="card pad kpi"><div class="label">Monthly savings from deletions</div><div class="value">${money(saved)}<span class="faint" style="font-size:15px">/mo</span></div><div class="sub">Estimates from the report</div></div>
+    <div class="card pad kpi"><div class="label">Verified in AWS</div><div class="value">${cnt("verified")}</div><div class="sub">${all.length - cnt("verified") - cnt("still-exists") - cnt("error")} not checked yet</div></div>
+    <div class="card pad kpi"><div class="label">Needs attention</div><div class="value" style="color:${cnt("still-exists") ? "var(--red)" : "inherit"}">${cnt("still-exists") + cnt("error")}</div><div class="sub">${cnt("still-exists")} still exist or reopened · ${cnt("error")} check failed</div></div>
+  </div>`;
+  v.innerHTML = kpis + `<div id="htable"></div>`;
+  table($("#htable", v), {
+    key: "history", rows,
+    selectable: () => true,
+    emptyText: all.length ? "Nothing matches these filters." : "Nothing has been deleted or fixed yet. Completed changes appear here.",
+    toolbar: `<input type="search" data-f="q" placeholder="Search resource, creator, job…  ( / )" value="${esc(f.q || "")}">
+      <select data-f="fix">${opts([], "", "All changes")}${Object.entries(FIX_LABEL).map(([k, l]) => `<option value="${k}" ${f.fix === k ? "selected" : ""}>${l}</option>`).join("")}</select>
+      <select data-f="vs"><option value="">Any verification</option>${[["none", "Not verified"], ["verified", "Verified"], ["still-exists", "Still exists"], ["error", "Check failed"]].map(([k, l]) => `<option value="${k}" ${f.vs === k ? "selected" : ""}>${l}</option>`).join("")}</select>
+      <button class="btn primary" id="hverify" ${all.length ? "" : "disabled"}>${selected.length ? `Verify ${selected.length} selected in AWS` : "Verify all in AWS"}</button>
+      <button class="btn" id="hcsv" ${all.length ? "" : "disabled"}>Export CSV</button>`,
+    cols: [
+      { label: "When (UTC)", cls: "nw", desc: true, sort: (r) => r.ts, render: (r) => `<span class="mono">${esc(r.ts.replace("T", " ").slice(0, 16))}</span>` },
+      { label: "Resource", sort: (r) => r.resource_id, render: (r) => { const u = consoleUrlFor(r); return `<div class="res"><span class="mono">${esc(r.resource_id)}</span>${consoleLink(u)}</div><div class="res-sub">${esc([r.region, r.account_name || r.account_id].filter(Boolean).join(" · "))}</div>`; } },
+      { label: "Change", sort: (r) => r.fix, render: (r) => `<div>${esc(FIX_LABEL[r.fix] || r.fix)}</div><div class="res-sub" title="${esc(r.detail)}">${esc(r.snapshot_id ? "Backup " + r.snapshot_id : r.detail || "")}</div>` },
+      { label: "Created by", cls: "creator", sort: (r) => r.created_by || "~", render: (r) => r.created_by ? esc(r.created_by) : `<span class="faint">Unknown</span>` },
+      { label: "Owner", cls: "nw owner wide-only", sort: (r) => r.owner, render: ownerCell },
+      { label: "Done by", cls: "creator", sort: (r) => r.identity, render: (r) => `<span title="${esc(r.identity)}">${esc(shortIdentity(r.identity))}</span><div class="res-sub mono">Job ${esc(r.job_id)}</div>` },
+      { label: "Savings/mo", cls: "num", desc: true, sort: (r) => r.savings || 0, render: (r) => r.fix === "delete-volume" ? money(r.savings) : `<span class="faint">–</span>` },
+      { label: "Verification", sort: (r) => r.verify_status || "", render: verifyCell },
+    ],
+    onRow: openHistoryDrawer,
+  });
+  bindFilters($("#htable", v), "history");
+  $("#hverify", v).onclick = () => verifyHistory(selected.length ? selected.map((r) => r.id) : null);
+  $("#hcsv", v).onclick = () => downloadCsv("cleanup-history.csv", rows.map((r) => ({ ...r, change: FIX_LABEL[r.fix] })),
+    ["ts", "change", "resource_id", "resource_arn", "account_id", "region", "created_by", "owner", "identity", "job_id", "savings", "snapshot_id", "verify_status", "verify_detail", "verified_at"]);
+}
+
+function shortIdentity(arn) {
+  const p = (arn || "").split("/");
+  return p.length > 1 ? p[p.length - 1] : arn || "";
+}
+
+function consoleUrlFor(r) {
+  const reg = r.region;
+  if (r.fix === "delete-volume") return `https://${reg}.console.aws.amazon.com/ec2/home?region=${reg}#VolumeDetails:volumeId=${encodeURIComponent(r.resource_id)}`;
+  if (r.fix === "revoke-open-ingress") return `https://${reg}.console.aws.amazon.com/ec2/home?region=${reg}#SecurityGroup:groupId=${encodeURIComponent(r.resource_id)}`;
+  if (r.fix === "delete-eks-cluster") return `https://${reg}.console.aws.amazon.com/eks/home?region=${reg}#/clusters/${encodeURIComponent(r.resource_id)}`;
+  if (r.fix === "delete-ecs-cluster") return `https://${reg}.console.aws.amazon.com/ecs/v2/clusters/${encodeURIComponent(r.resource_id)}?region=${reg}`;
+  return "";
+}
+
+function openHistoryDrawer(r) {
+  const kv = (k, val) => (val ? `<dt>${k}</dt><dd>${val}</dd>` : "");
+  const ct = `https://${r.region}.console.aws.amazon.com/cloudtrailv2/home?region=${r.region}#/events?ResourceName=${encodeURIComponent(r.resource_id)}`;
+  $("#drawer-body").innerHTML = `
+    <button class="btn ghost icon close" id="dclose" title="Close (Esc)">✕</button>
+    <div class="faint" style="font-size:12px;margin-bottom:4px">${esc(FIX_LABEL[r.fix] || r.fix)}</div>
+    <h2 class="mono">${esc(r.resource_id)}</h2>
+    <div>${verifyCell(r)}</div>
+    <dl class="kv">
+      ${kv("When", esc(r.ts.replace("T", " ").replace("Z", " UTC")))}
+      ${kv("Result", esc(r.detail))}
+      ${kv("Account", `${esc(r.account_name)} (${esc(r.account_id)})`)}
+      ${kv("Region", esc(r.region))}
+      ${kv("Created by", esc(r.created_by || "Unknown"))}
+      ${kv("Owner tag", ownerCell(r))}
+      ${kv("Done by", `<span class="mono">${esc(r.identity)}</span>`)}
+      ${kv("Job", `<span class="mono">${esc(r.job_id)}</span>`)}
+      ${r.fix === "delete-volume" ? kv("Savings", money(r.savings) + "/mo") : ""}
+      ${kv("Backup snapshot", r.snapshot_id ? `<span class="mono">${esc(r.snapshot_id)}</span>` : "")}
+      ${kv("ARN", `<span class="mono">${esc(r.resource_arn)}</span>`)}
+      ${r.verify_status ? kv("Last verification", `${esc(r.verify_detail)}<div class="faint">${esc((r.verified_at || "").replace("T", " ").replace("Z", " UTC"))}</div>`) : ""}
+    </dl>
+    ${r.restore_command ? `<h3>Restore the removed rules</h3><pre class="cmd">${esc(r.restore_command)}</pre><button class="btn sm" id="hcopy">Copy command</button>` : ""}
+    ${r.snapshot_id ? `<div class="notice info">To restore this volume, create a new volume from snapshot ${esc(r.snapshot_id)} in EC2 > Snapshots > Actions > Create volume from snapshot.</div>` : ""}
+    <div style="display:flex;gap:8px;margin-top:16px;flex-wrap:wrap">
+      <button class="btn primary" id="hv1">Verify in AWS</button>
+      <a class="btn" href="${esc(consoleUrlFor(r))}" target="_blank" rel="noopener">Open in AWS console ↗</a>
+      <a class="btn ghost" href="${esc(ct)}" target="_blank" rel="noopener">View in CloudTrail ↗</a>
+      <button class="btn ghost" id="hlog">Show steps in activity log</button>
+    </div>`;
+  $("#drawer").classList.remove("hidden");
+  $("#dclose").onclick = closeDrawer;
+  if ($("#hcopy")) $("#hcopy").onclick = () => { navigator.clipboard.writeText(r.restore_command); toast("Copied"); };
+  $("#hv1").onclick = async () => { await verifyHistory([r.id]); const nr = S.history.find((x) => x.id === r.id); if (nr) openHistoryDrawer({ ...nr, ids: ["h" + nr.id] }); };
+  $("#hlog").onclick = () => { S.filters.activity = { q: r.job_id }; go("activity"); };
 }
 
 /* ---------- activity + reports ---------- */
@@ -832,7 +1012,9 @@ async function watchJob(jobId, allIds) {
   else {
     if (!job.dry_run) {
       job.items.filter((i) => ["deleted", "fixed", "gone"].includes(i.status)).forEach((i) => S.selected.delete(i.id));
-      toast(`Done: ${ok} of ${total} changed`, "ok");
+      toast(`Done: ${ok} of ${total} changed. See Cleanup history.`, "ok");
+      S.history = null;
+      loadHistory();
     }
     await refreshItems();
   }
@@ -849,7 +1031,7 @@ function closeModal() { $("#modal").classList.add("hidden"); }
 
 /* ---------- wiring ---------- */
 function wire() {
-  $$("#nav a").forEach((a) => (a.onclick = () => go(a.dataset.view)));
+  $$("#nav a").forEach((a) => (a.onclick = () => { if (a.dataset.view === "history") S.history = null; go(a.dataset.view); }));
   $("#import-btn").onclick = () => $("#file").click();
   $("#file").onchange = (e) => { importFile(e.target.files[0]); e.target.value = ""; };
   $("#refresh-id").onclick = loadIdentity;
@@ -883,5 +1065,6 @@ function wire() {
   S.view = TITLES[v] ? v : "overview";
   $$("#nav a").forEach((a) => a.classList.toggle("active", a.dataset.view === S.view));
   loadIdentity();
+  loadHistory();
   await loadReports();
 })();

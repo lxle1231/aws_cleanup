@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .aws import Aws, Jobs, check_items
+from .aws import Aws, Jobs, check_items, verify_change
 from .creators import CreatorScan, lookup_targets
 from .links import enrich
 from .parser import ReportError, parse_report
@@ -37,6 +37,10 @@ class ExecuteBody(Ids):
     detach_stopped: bool = False
     keep_web_ports: bool = True
     confirm: str = ""
+
+
+class VerifyBody(BaseModel):
+    ids: list[int] | None = None
 
 
 class ProfileBody(BaseModel):
@@ -162,6 +166,10 @@ def create_app(store: Store | None = None, aws: Aws | None = None) -> FastAPI:
         its = [i for i in report_items(rid, body.ids) if i.get("actionable")]
         if not its:
             raise HTTPException(400, "None of the selected items can be acted on")
+        creators = store.creators()
+        for it in its:
+            t = lookup_targets(it)
+            it["created_by"] = creators.get(t[0]) if t else None
         opts = body.model_dump(exclude={"ids", "confirm"})
         job_id = jobs.start(rid, its, opts)
         return {"job_id": job_id}
@@ -172,6 +180,32 @@ def create_app(store: Store | None = None, aws: Aws | None = None) -> FastAPI:
         if j is None:
             raise HTTPException(404, "Job not found")
         return j
+
+    # history ------------------------------------------------------------------
+    @app.get("/api/history")
+    def history():
+        return store.changes()
+
+    @app.post("/api/history/verify")
+    def verify(body: VerifyBody):
+        ident = aws.identity()
+        if not ident.get("ok"):
+            raise HTTPException(401, ident.get("error", "Not signed in to AWS"))
+        rows = store.changes(body.ids)
+        out = {}
+        from concurrent.futures import ThreadPoolExecutor
+
+        def one(ch):
+            if ch["account_id"] != ident["account"]:
+                return ch["id"], ("skipped", f"Signed in to {ident['account']}, this was in {ch['account_id']}")
+            return ch["id"], verify_change(aws, ch)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for cid, (st, detail) in pool.map(one, rows):
+                if st != "skipped":
+                    store.set_verify(cid, st, detail)
+                out[cid] = {"verify_status": st, "verify_detail": detail}
+        return out
 
     # audit ----------------------------------------------------------------------
     @app.get("/api/audit")

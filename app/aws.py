@@ -337,6 +337,16 @@ class Jobs:
                 set_status(g, status, detail if g is it else f"{detail} (same resource as another selected finding)")
             if status in ("deleted", "fixed"):
                 self.store.set_state([it["resource_arn"]], status, f"{status.capitalize()} by job {job['id']}")
+                with self._lock:
+                    p = progress[it["id"]]
+                    snap, restore = p.get("snapshot_id"), p.get("restore_command")
+                cb = it.get("created_by") or {}
+                self.store.add_change(
+                    job_id=job["id"], report_id=job["report_id"], identity=ident.get("arn", ""),
+                    account_id=it["account_id"], account_name=it.get("account_name", ""), region=it["region"],
+                    resource_arn=it["resource_arn"], resource_id=it["resource_id"], fix=it.get("fix"),
+                    result=status, detail=detail, savings=it.get("savings") or 0, snapshot_id=snap,
+                    restore_command=restore, created_by=cb.get("user", ""), owner=it.get("owner", ""))
 
         with ThreadPoolExecutor(max_workers=int(job["opts"].get("parallel", 6))) as pool:
             list(pool.map(work, groups.values()))
@@ -500,3 +510,37 @@ class Jobs:
             else:
                 result = ("failed", _err(exc))
             return (*result, None) if want_resp else result
+
+
+def verify_change(aws: Aws, ch: dict[str, Any]) -> tuple[str, str]:
+    """Check in AWS that a recorded deletion or fix is still in effect."""
+    region, rid, fix = ch["region"], ch["resource_id"], ch["fix"]
+    try:
+        if fix == "delete-volume":
+            ec2 = aws.ec2(region)
+            vols = ec2.describe_volumes(Filters=[{"Name": "volume-id", "Values": [rid]}]).get("Volumes", [])
+            if vols:
+                return "still-exists", f"Volume still exists (state {vols[0].get('State')})"
+            msg = "Volume is gone"
+            if ch.get("snapshot_id"):
+                snaps = ec2.describe_snapshots(Filters=[{"Name": "snapshot-id", "Values": [ch["snapshot_id"]]}]).get("Snapshots", [])
+                msg += f"; backup snapshot {ch['snapshot_id']} " + (f"is {snaps[0].get('State')}" if snaps else "no longer exists")
+            return "verified", msg
+        if fix == "revoke-open-ingress":
+            info = check_security_groups(aws, [{"id": "x", "region": region, "resource_id": rid}], keep_web_ports=True)["x"]
+            if info["live"] == "gone":
+                return "verified", "Security group no longer exists"
+            if info["live"] == "clean":
+                return "verified", "No internet-open inbound rules"
+            if info["live"] == "ready":
+                return "still-exists", "Internet-open rules are back: " + "; ".join(info["open_rules"])
+            return "error", info.get("detail", "")
+        if fix == "delete-eks-cluster":
+            info = clusters.eks_inspect(aws.client("eks", region), rid)
+            return ("verified", "Cluster is gone") if info["live"] == "gone" else ("still-exists", f"Cluster still exists ({info.get('state')})")
+        if fix == "delete-ecs-cluster":
+            info = clusters.ecs_inspect(aws.client("ecs", region), rid)
+            return ("verified", "Cluster is gone") if info["live"] == "gone" else ("still-exists", "Cluster still exists")
+    except Exception as exc:  # noqa: BLE001
+        return "error", _err(exc)
+    return "error", f"Unknown change type {fix}"

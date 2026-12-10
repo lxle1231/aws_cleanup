@@ -46,6 +46,14 @@ CREATE TABLE IF NOT EXISTS item_state (
 CREATE TABLE IF NOT EXISTS creators (
   key TEXT PRIMARY KEY, data TEXT, checked_at TEXT
 );
+CREATE TABLE IF NOT EXISTS changes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts TEXT, job_id TEXT, report_id INTEGER, identity TEXT,
+  account_id TEXT, account_name TEXT, region TEXT, resource_arn TEXT, resource_id TEXT,
+  fix TEXT, result TEXT, detail TEXT, savings REAL, snapshot_id TEXT, restore_command TEXT,
+  created_by TEXT, owner TEXT,
+  verify_status TEXT, verify_detail TEXT, verified_at TEXT
+);
 CREATE TABLE IF NOT EXISTS audit (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   ts TEXT, job_id TEXT, report_id INTEGER, identity TEXT,
@@ -140,6 +148,33 @@ class Store:
         with _lock:
             self.db.execute("INSERT OR REPLACE INTO creators (key, data, checked_at) VALUES (?,?,?)",
                             (key, json.dumps(data), now()))
+            self.db.commit()
+
+    # history of completed changes ------------------------------------------
+    CHANGE_COLS = ["ts", "job_id", "report_id", "identity", "account_id", "account_name", "region", "resource_arn",
+                   "resource_id", "fix", "result", "detail", "savings", "snapshot_id", "restore_command", "created_by", "owner"]
+
+    def add_change(self, **row: Any) -> None:
+        row.setdefault("ts", now())
+        cols = self.CHANGE_COLS
+        with _lock:
+            self.db.execute(f"INSERT INTO changes ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
+                            [row.get(c) for c in cols])
+            self.db.commit()
+
+    def changes(self, ids: list[int] | None = None) -> list[dict[str, Any]]:
+        with _lock:
+            if ids is None:
+                rows = self.db.execute("SELECT * FROM changes ORDER BY id DESC").fetchall()
+            else:
+                q = ",".join("?" * len(ids)) or "''"
+                rows = self.db.execute(f"SELECT * FROM changes WHERE id IN ({q}) ORDER BY id DESC", ids).fetchall()
+        return [dict(r) for r in rows]
+
+    def set_verify(self, cid: int, status: str, detail: str) -> None:
+        with _lock:
+            self.db.execute("UPDATE changes SET verify_status=?, verify_detail=?, verified_at=? WHERE id=?",
+                            (status, detail, now(), cid))
             self.db.commit()
 
     # audit ----------------------------------------------------------------

@@ -231,3 +231,35 @@ def test_delete_eks_and_ecs_clusters(env):
     steps = [a["action"] for a in client.get("/api/audit").json() if a["resource"].endswith("cluster/demo") and not a["dry_run"]]
     assert steps.count("delete-nodegroup") >= 2 and "delete-cluster" in steps
     assert steps.index("delete-cluster") < min(i for i, s in enumerate(steps) if s == "delete-nodegroup")  # audit is newest first
+
+
+def test_history_records_changes_and_verifies_them(env):
+    client, ec2 = env
+    vol = ec2.create_volume(AvailabilityZone="us-east-1a", Size=8)["VolumeId"]
+    vpc = ec2.describe_vpcs()["Vpcs"][0]["VpcId"]
+    sg = ec2.create_security_group(GroupName="open2", Description="d", VpcId=vpc)["GroupId"]
+    ssh = [{"IpProtocol": "tcp", "FromPort": 22, "ToPort": 22, "IpRanges": [{"CidrIp": "0.0.0.0/0"}]}]
+    ec2.authorize_security_group_ingress(GroupId=sg, IpPermissions=ssh)
+    rid = upload(client, make_report([cost_row(vol)], [sh_row(sg)]))
+    ids = [i["id"] for i in client.get(f"/api/reports/{rid}/items").json()]
+
+    # Dry runs are not history.
+    wait_job(client, client.post(f"/api/reports/{rid}/execute", json={"ids": ids, "dry_run": True}, headers=H).json()["job_id"])
+    assert client.get("/api/history").json() == []
+
+    wait_job(client, client.post(f"/api/reports/{rid}/execute", json={"ids": ids, "dry_run": False, "confirm": "DELETE"}, headers=H).json()["job_id"])
+    hist = {h["fix"]: h for h in client.get("/api/history").json()}
+    assert set(hist) == {"delete-volume", "revoke-open-ingress"}
+    assert hist["delete-volume"]["snapshot_id"].startswith("snap-") and hist["delete-volume"]["savings"] == 4
+    assert "authorize-security-group-ingress" in hist["revoke-open-ingress"]["restore_command"]
+
+    res = client.post("/api/history/verify", json={}, headers=H).json()
+    assert {v["verify_status"] for v in res.values()} == {"verified"}
+
+    # Someone re-opens the security group: verification flags it.
+    ec2.authorize_security_group_ingress(GroupId=sg, IpPermissions=ssh)
+    sg_id = str(hist["revoke-open-ingress"]["id"])
+    res = client.post("/api/history/verify", json={"ids": [int(sg_id)]}, headers=H).json()
+    assert res[sg_id]["verify_status"] == "still-exists"
+    row = [h for h in client.get("/api/history").json() if h["fix"] == "revoke-open-ingress"][0]
+    assert row["verify_status"] == "still-exists" and "22" in row["verify_detail"]
