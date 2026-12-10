@@ -1,0 +1,187 @@
+"""End-to-end API tests against a mocked AWS (moto). No real AWS calls."""
+import io
+import time
+from pathlib import Path
+
+import boto3
+import openpyxl
+import pytest
+from fastapi.testclient import TestClient
+from moto import mock_aws
+
+from app.aws import Aws
+from app.server import create_app
+from app.store import Store
+
+H = {"X-AWS-Cleanup": "1"}
+ACCOUNT = "123456789012"  # moto's default account
+
+
+def make_report(rows_cost, rows_sh):
+    wb = openpyxl.Workbook()
+    wb.active.title = "Overview"
+    wb.active.append(["Weekly AWS report: test"])
+    wb.active.append(["Generated 2026-12-07 11:31 UTC for 1 accounts"])
+    ws = wb.create_sheet("Cost Optimization - all")
+    ws.append(["Cost Optimization Hub recommendations (verbose report)"]); ws.append(["n rows"]); ws.append([])
+    ws.append(["Status", "FirstReported", "Account", "AccountName", "Region", "ActionType", "ResourceType", "Resource",
+               "CurrentResource", "RecommendedResource", "EstimatedMonthlySavings", "EstimatedMonthlyCost", "Owner", "RecommendationId"])
+    for r in rows_cost:
+        ws.append(r)
+    ws = wb.create_sheet("Security Hub - all")
+    ws.append(["Security Hub findings"]); ws.append(["n rows"]); ws.append([])
+    ws.append(["Account", "AccountName", "Region", "Severity", "Status", "Standard", "Resource", "Owner", "Title", "Description"])
+    for r in rows_sh:
+        ws.append(r)
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def cost_row(vol, region="us-east-1", account=ACCOUNT):
+    return ["Existing", "2026-11-30", account, "sbx", region, "Delete", "EbsVolume",
+            f"arn:aws:ec2:{region}:{account}:volume/{vol}", vol, "Create a snapshot and delete.", 4, 4, "owner_not_set", "r1"]
+
+
+def sh_row(sg, control="EC2.19", region="us-east-1"):
+    return [ACCOUNT, "sbx", region, "CRITICAL", "NOTIFIED", f"security-control/{control}",
+            f"arn:aws:ec2:{region}:{ACCOUNT}:security-group/{sg}", "owner_not_set", "SG open", "desc"]
+
+
+@pytest.fixture
+def env(tmp_path):
+    with mock_aws():
+        ec2 = boto3.client("ec2", region_name="us-east-1")
+        client = TestClient(create_app(store=Store(tmp_path / "t.db"), aws=Aws()), base_url="http://127.0.0.1")
+        yield client, ec2
+
+
+def upload(client, data):
+    r = client.post("/api/reports", files={"file": ("r.xlsx", data)}, headers=H)
+    assert r.status_code == 200, r.text
+    return r.json()["id"]
+
+
+def wait_job(client, job_id):
+    for _ in range(100):
+        j = client.get(f"/api/jobs/{job_id}").json()
+        if j["state"] == "done":
+            return j
+        time.sleep(0.1)
+    raise AssertionError("job did not finish")
+
+
+def test_requires_header_and_local_host(env):
+    client, _ = env
+    assert client.post("/api/reports/1/check", json={"ids": []}).status_code == 403
+    evil = TestClient(client.app, base_url="http://evil.example")
+    assert evil.get("/api/reports").status_code == 403
+
+
+def test_dry_run_changes_nothing_then_real_run_snapshots_and_deletes(env):
+    client, ec2 = env
+    free = ec2.create_volume(AvailabilityZone="us-east-1a", Size=8)["VolumeId"]
+    rid = upload(client, make_report([cost_row(free), cost_row("vol-00000000000000000")], []))
+    items = client.get(f"/api/reports/{rid}/items").json()
+    ids = [i["id"] for i in items]
+
+    live = client.post(f"/api/reports/{rid}/check", json={"ids": ids}, headers=H).json()
+    assert sorted(v["live"] for v in live.values()) == ["gone", "ready"]
+
+    job = wait_job(client, client.post(f"/api/reports/{rid}/execute", json={"ids": ids, "dry_run": True}, headers=H).json()["job_id"])
+    assert sorted(i["status"] for i in job["items"]) == ["gone", "would-delete"]
+    assert ec2.describe_volumes(VolumeIds=[free])["Volumes"]
+    mine = lambda: ec2.describe_snapshots(Filters=[{"Name": "volume-id", "Values": [free]}])["Snapshots"]  # noqa: E731
+    assert not mine()
+
+    # A real run needs the confirmation word.
+    r = client.post(f"/api/reports/{rid}/execute", json={"ids": ids, "dry_run": False}, headers=H)
+    assert r.status_code == 400
+    job = wait_job(client, client.post(f"/api/reports/{rid}/execute",
+                                       json={"ids": ids, "dry_run": False, "confirm": "DELETE"}, headers=H).json()["job_id"])
+    st = {i["resource_id"]: i["status"] for i in job["items"]}
+    assert st[free] == "deleted"
+    snaps = mine()
+    assert len(snaps) == 1 and any(t["Key"] == "aws-cleanup:source-volume" for t in snaps[0]["Tags"])
+    assert not ec2.describe_volumes(Filters=[{"Name": "volume-id", "Values": [free]}])["Volumes"]
+
+    items = client.get(f"/api/reports/{rid}/items").json()
+    assert {i["resource_id"]: i["app_state"] for i in items}[free] == "deleted"
+    audit = client.get("/api/audit").json()
+    assert any(a["action"] == "delete" and a["result"] == "ok" and not a["dry_run"] for a in audit)
+    assert client.get("/api/audit.csv").text.startswith("ts,job_id")
+
+
+def test_attached_protected_kept_and_wrong_account_are_never_deleted(env):
+    client, ec2 = env
+    inst = ec2.run_instances(ImageId="ami-12c6146b", MinCount=1, MaxCount=1, Placement={"AvailabilityZone": "us-east-1a"})["Instances"][0]["InstanceId"]
+    att = ec2.create_volume(AvailabilityZone="us-east-1a", Size=8)["VolumeId"]
+    ec2.attach_volume(VolumeId=att, InstanceId=inst, Device="/dev/sdf")
+    prot = ec2.create_volume(AvailabilityZone="us-east-1a", Size=8,
+                             TagSpecifications=[{"ResourceType": "volume", "Tags": [{"Key": "DoNotDelete", "Value": "true"}]}])["VolumeId"]
+    kept = ec2.create_volume(AvailabilityZone="us-east-1a", Size=8)["VolumeId"]
+    other = ec2.create_volume(AvailabilityZone="us-east-1a", Size=8)["VolumeId"]
+    rid = upload(client, make_report([cost_row(att), cost_row(prot), cost_row(kept), cost_row(other, account="999999999999")], []))
+    items = {i["resource_id"]: i for i in client.get(f"/api/reports/{rid}/items").json()}
+    client.post(f"/api/reports/{rid}/state", json={"ids": [items[kept]["id"]], "state": "kept"}, headers=H)
+
+    ids = [i["id"] for i in items.values()]
+    job = wait_job(client, client.post(f"/api/reports/{rid}/execute",
+                                       json={"ids": ids, "dry_run": False, "confirm": "DELETE", "detach_stopped": True}, headers=H).json()["job_id"])
+    st = {i["resource_id"]: i["status"] for i in job["items"]}
+    assert st == {att: "blocked", prot: "blocked", kept: "blocked", other: "blocked"}
+    remaining = {v["VolumeId"] for v in ec2.describe_volumes()["Volumes"]}
+    assert {att, prot, kept, other} <= remaining
+
+
+def test_only_report_items_can_be_acted_on(env):
+    client, ec2 = env
+    vol = ec2.create_volume(AvailabilityZone="us-east-1a", Size=8)["VolumeId"]
+    rid = upload(client, make_report([cost_row("vol-0aaaaaaaaaaaaaaaa")], []))
+    r = client.post(f"/api/reports/{rid}/execute", json={"ids": ["made-up-id", vol], "dry_run": False, "confirm": "DELETE"}, headers=H)
+    assert r.status_code == 400
+    assert ec2.describe_volumes(VolumeIds=[vol])["Volumes"]
+
+
+def test_revoke_open_security_group_rules(env):
+    client, ec2 = env
+    vpc = ec2.describe_vpcs()["Vpcs"][0]["VpcId"]
+    sg = ec2.create_security_group(GroupName="open", Description="d", VpcId=vpc)["GroupId"]
+    ec2.authorize_security_group_ingress(GroupId=sg, IpPermissions=[
+        {"IpProtocol": "tcp", "FromPort": 22, "ToPort": 22, "IpRanges": [{"CidrIp": "0.0.0.0/0"}]},
+        {"IpProtocol": "tcp", "FromPort": 443, "ToPort": 443, "IpRanges": [{"CidrIp": "0.0.0.0/0"}]},
+        {"IpProtocol": "tcp", "FromPort": 5432, "ToPort": 5432, "IpRanges": [{"CidrIp": "10.0.0.0/8"}]},
+    ])
+    rid = upload(client, make_report([], [sh_row(sg, "EC2.19"), sh_row(sg, "EC2.13"), sh_row(sg, "Lambda.3")]))
+    items = client.get(f"/api/reports/{rid}/items").json()
+    fixable = [i["id"] for i in items if i["fix"] == "revoke-open-ingress"]
+    assert len(fixable) == 2
+
+    live = client.post(f"/api/reports/{rid}/check", json={"ids": fixable}, headers=H).json()
+    assert all(v["live"] == "ready" and v["open_rules"] == ["tcp 22 from 0.0.0.0/0"] for v in live.values())
+
+    job = wait_job(client, client.post(f"/api/reports/{rid}/execute",
+                                       json={"ids": fixable, "dry_run": False, "confirm": "DELETE"}, headers=H).json()["job_id"])
+    assert {i["status"] for i in job["items"]} == {"fixed"}
+    rules = ec2.describe_security_group_rules(Filters=[{"Name": "group-id", "Values": [sg]}])["SecurityGroupRules"]
+    ingress = sorted((r["FromPort"], r.get("CidrIpv4")) for r in rules if not r["IsEgress"])
+    assert ingress == [(443, "0.0.0.0/0"), (5432, "10.0.0.0/8")]
+    audit = client.get("/api/audit").json()
+    backup = [a for a in audit if a["action"] == "backup-rules"]
+    assert len(backup) == 1 and "authorize-security-group-ingress" in backup[0]["detail"]
+
+
+def test_detaches_only_from_stopped_instances(env):
+    client, ec2 = env
+    inst = ec2.run_instances(ImageId="ami-12c6146b", MinCount=1, MaxCount=1, Placement={"AvailabilityZone": "us-east-1a"})["Instances"][0]["InstanceId"]
+    vol = ec2.create_volume(AvailabilityZone="us-east-1a", Size=8)["VolumeId"]
+    ec2.attach_volume(VolumeId=vol, InstanceId=inst, Device="/dev/sdf")
+    ec2.stop_instances(InstanceIds=[inst])
+    rid = upload(client, make_report([cost_row(vol)], []))
+    ids = [i["id"] for i in client.get(f"/api/reports/{rid}/items").json()]
+    # Without the option: blocked.
+    job = wait_job(client, client.post(f"/api/reports/{rid}/execute", json={"ids": ids, "dry_run": False, "confirm": "DELETE"}, headers=H).json()["job_id"])
+    assert job["items"][0]["status"] == "blocked"
+    job = wait_job(client, client.post(f"/api/reports/{rid}/execute",
+                                       json={"ids": ids, "dry_run": False, "confirm": "DELETE", "detach_stopped": True}, headers=H).json()["job_id"])
+    assert job["items"][0]["status"] == "deleted", job["items"][0]

@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AWS Cleanup</title>
+<link rel="stylesheet" href="/static/app.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%232563eb'/><path d='M9 12h14l-1.3 12.2a2 2 0 0 1-2 1.8h-7.4a2 2 0 0 1-2-1.8Z M7 9h18M13 9V7h6v2' stroke='white' stroke-width='2' fill='none' stroke-linejoin='round'/></svg>">
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="logo"><svg viewBox="0 0 32 32"><path d="M9 12h14l-1.3 12.2a2 2 0 0 1-2 1.8h-7.4a2 2 0 0 1-2-1.8Z M7 9h18M13 9V7h6v2" stroke="currentColor" stroke-width="2" fill="none" stroke-linejoin="round"/></svg></div>
+      <div><div class="brand-name">AWS Cleanup</div><div class="brand-sub">Weekly report review</div></div>
+    </div>
+    <nav id="nav">
+      <a data-view="overview"><span class="ico">◧</span>Overview</a>
+      <div class="nav-label">Take action</div>
+      <a data-view="cost"><span class="ico">$</span>Cost savings<span class="badge" id="b-cost"></span></a>
+      <a data-view="sg"><span class="ico">⛨</span>Open security groups<span class="badge" id="b-sg"></span></a>
+      <div class="nav-label">Review</div>
+      <a data-view="securityhub"><span class="ico">◎</span>Security Hub<span class="badge muted" id="b-sh"></span></a>
+      <a data-view="guardduty"><span class="ico">◉</span>GuardDuty<span class="badge muted" id="b-gd"></span></a>
+      <div class="nav-label">History</div>
+      <a data-view="activity"><span class="ico">≡</span>Activity log</a>
+      <a data-view="reports"><span class="ico">⎘</span>Imported reports</a>
+    </nav>
+    <div class="side-foot">
+      <div class="report-card" id="report-card"></div>
+      <button class="btn primary block" id="import-btn">Import report</button>
+      <input type="file" id="file" accept=".xlsx" hidden>
+    </div>
+  </aside>
+
+  <main>
+    <header class="topbar">
+      <div>
+        <h1 id="title">Overview</h1>
+        <div class="subtitle" id="subtitle"></div>
+      </div>
+      <div class="top-right">
+        <div class="identity" id="identity"></div>
+        <select id="profile" title="AWS profile"></select>
+        <button class="btn ghost icon" id="refresh-id" title="Check AWS sign-in again">↻</button>
+      </div>
+    </header>
+    <section id="view" class="view"></section>
+  </main>
+</div>
+
+<div class="selbar hidden" id="selbar">
+  <div class="sel-info"><strong id="sel-count">0</strong> selected <span class="sel-sub" id="sel-sub"></span></div>
+  <div class="sel-actions">
+    <button class="btn ghost" id="sel-clear">Clear</button>
+    <button class="btn ghost" id="sel-keep" title="Mark as keep: they stay listed but can't be deleted, now or in future reports">Mark keep</button>
+    <button class="btn ghost" id="sel-unkeep">Unmark keep</button>
+    <button class="btn" id="sel-check">Check live in AWS</button>
+    <button class="btn primary" id="sel-run">Review &amp; run…</button>
+  </div>
+</div>
+
+<div class="drawer hidden" id="drawer"><div class="drawer-inner" id="drawer-body"></div></div>
+<div class="modal-bg hidden" id="modal"><div class="modal" id="modal-body"></div></div>
+<div class="dropzone hidden" id="dropzone"><div>Drop the weekly report to import it</div></div>
+<div class="toasts" id="toasts"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>
