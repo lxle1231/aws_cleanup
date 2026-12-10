@@ -72,7 +72,7 @@ clean up the resources you choose, safely.
 
 ## Run it
 
-Requires Python 3.10+.
+Requires Python 3.9 or newer.
 
 ```bash
 aws sso login --profile <your-profile>   # or however you normally sign in

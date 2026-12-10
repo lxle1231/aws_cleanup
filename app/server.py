@@ -4,7 +4,7 @@ from __future__ import annotations
 import csv
 import io
 from pathlib import Path
-from typing import Any
+from typing import Any, List, Optional
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
@@ -40,7 +40,7 @@ class ExecuteBody(Ids):
 
 
 class VerifyBody(BaseModel):
-    ids: list[int] | None = None
+    ids: Optional[List[int]] = None
 
 
 class ProfileBody(BaseModel):
