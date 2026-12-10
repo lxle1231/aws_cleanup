@@ -12,6 +12,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .aws import Aws, Jobs, check_items
+from .creators import CreatorScan, lookup_targets
+from .links import enrich
 from .parser import ReportError, parse_report
 from .store import Store
 
@@ -45,6 +47,7 @@ def create_app(store: Store | None = None, aws: Aws | None = None) -> FastAPI:
     store = store or Store()
     aws = aws or Aws()
     jobs = Jobs(aws, store)
+    scan = CreatorScan(store, lambda region: aws.client("cloudtrail", region))
     live: dict[str, dict[str, Any]] = {}
     app = FastAPI(title="AWS Cleanup", docs_url=None, redoc_url=None)
     app.state.store, app.state.aws, app.state.jobs = store, aws, jobs
@@ -104,10 +107,28 @@ def create_app(store: Store | None = None, aws: Aws | None = None) -> FastAPI:
         its = report_items(rid)
         prev = store.previous_arns(rid)
         has_prev = bool(prev)
+        creators = store.creators()
         for it in its:
             it["live"] = live.get(it["id"])
             it["new_this_week"] = has_prev and it["resource_arn"] not in prev
+            t = lookup_targets(it)
+            it["created_by"] = creators.get(t[0]) if t else {"status": "n/a"}
+            enrich(it)
         return its
+
+    @app.post("/api/reports/{rid}/creators")
+    def scan_creators(rid: int, force: bool = False):
+        ident = aws.identity()
+        if not ident.get("ok"):
+            raise HTTPException(401, ident.get("error", "Not signed in to AWS"))
+        its = [i for i in report_items(rid) if i["account_id"] == ident["account"]]
+        if not its:
+            raise HTTPException(400, "You are signed in to a different AWS account than this report")
+        return scan.start(its, force=force)
+
+    @app.get("/api/creators/status")
+    def scan_status():
+        return scan.status()
 
     @app.post("/api/reports/{rid}/check")
     def check(rid: int, body: Ids):

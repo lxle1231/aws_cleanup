@@ -29,6 +29,10 @@ def fix_for(source: str, resource_type: str, action: str) -> str:
         return "delete-volume"
     if source == "securityhub" and resource_type == "ec2:security-group" and action in OPEN_SG_CONTROLS:
         return "revoke-open-ingress"
+    if source == "securityhub" and resource_type == "eks:cluster":
+        return "delete-eks-cluster"
+    if source == "securityhub" and resource_type == "ecs:cluster":
+        return "delete-ecs-cluster"
     return ""
 
 
@@ -127,6 +131,9 @@ def _resource_id(arn: str) -> str:
     # AWS::IAM::AccessKey:ASIA... -> ASIA...
     if arn.startswith("arn:"):
         tail = arn.split(":", 5)[-1]
+        if tail.startswith("stack/"):
+            # arn:...:stack/<name>/<uuid>: the name is what people recognise
+            return tail.split("/")[1]
         return re.split(r"[/:]", tail)[-1] if ("/" in tail or ":" in tail) else tail
     return arn.rsplit(":", 1)[-1] if ":" in arn else arn
 

@@ -17,6 +17,7 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError, NoCredentialsError, TokenRetrievalError
 
+from . import clusters
 from .store import Store, now
 
 PROTECT_TAGS = {"donotdelete", "do-not-delete", "do_not_delete", "protected", "aws-cleanup:keep", "keep"}
@@ -67,6 +68,9 @@ class Aws:
 
     def ec2(self, region: str):
         return self.session().client("ec2", region_name=region, config=BOTO_CFG)
+
+    def client(self, service: str, region: str):
+        return self.session().client(service, region_name=region, config=BOTO_CFG)
 
     # live check -------------------------------------------------------------
     def check_volumes(self, items: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -243,6 +247,16 @@ def check_items(aws: "Aws", items: list[dict[str, Any]]) -> dict[str, dict[str, 
         out.update(aws.check_volumes(vols))
     if sgs:
         out.update(check_security_groups(aws, sgs))
+    for i in items:
+        if i.get("fix") in ("delete-eks-cluster", "delete-ecs-cluster"):
+            try:
+                if i["fix"] == "delete-eks-cluster":
+                    info = clusters.eks_inspect(aws.client("eks", i["region"]), i["resource_id"])
+                else:
+                    info = clusters.ecs_inspect(aws.client("ecs", i["region"]), i["resource_id"])
+            except Exception as exc:  # noqa: BLE001
+                info = {"live": "error", "detail": _err(exc)}
+            out[i["id"]] = {**info, "checked_at": now()}
     return out
 
 
@@ -311,6 +325,8 @@ class Jobs:
                     status, detail = self._delete_volume(it, job, ident, log)
                 elif it.get("fix") == "revoke-open-ingress":
                     status, detail = self._revoke_open_ingress(it, job, ident, log)
+                elif it.get("fix") in ("delete-eks-cluster", "delete-ecs-cluster"):
+                    status, detail = self._delete_cluster(it, job, ident, log)
                 else:
                     status, detail = "blocked", "Not a supported action"
                     log(it, "preflight", "blocked", detail)
@@ -423,6 +439,15 @@ class Jobs:
             log(it, "preflight", "blocked", "Marked as keep")
             return "blocked", "Marked as keep"
         return None
+
+    def _delete_cluster(self, it: dict, job: dict, ident: dict, log: Callable) -> tuple[str, str]:
+        blocked = self._guard(it, ident, log)
+        if blocked:
+            return blocked
+        step = lambda action, result, detail="": log(it, action, result, detail)  # noqa: E731
+        if it["fix"] == "delete-eks-cluster":
+            return clusters.eks_delete(self.aws.client("eks", it["region"]), it["resource_id"], job["dry_run"], step)
+        return clusters.ecs_delete(self.aws.client("ecs", it["region"]), it["resource_id"], job["dry_run"], step)
 
     def _revoke_open_ingress(self, it: dict, job: dict, ident: dict, log: Callable) -> tuple[str, str]:
         dry = job["dry_run"]

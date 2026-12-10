@@ -43,6 +43,9 @@ CREATE TABLE IF NOT EXISTS item_state (
   state TEXT,              -- deleted | fixed | kept
   note TEXT, updated_at TEXT
 );
+CREATE TABLE IF NOT EXISTS creators (
+  key TEXT PRIMARY KEY, data TEXT, checked_at TEXT
+);
 CREATE TABLE IF NOT EXISTS audit (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   ts TEXT, job_id TEXT, report_id INTEGER, identity TEXT,
@@ -125,6 +128,18 @@ class Store:
                 )
             else:
                 self.db.executemany("DELETE FROM item_state WHERE resource_arn=?", [(a,) for a in arns])
+            self.db.commit()
+
+    # who created what (CloudTrail cache) --------------------------------------
+    def creators(self) -> dict[str, dict[str, Any]]:
+        with _lock:
+            rows = self.db.execute("SELECT * FROM creators").fetchall()
+        return {r["key"]: {**json.loads(r["data"]), "checked_at": r["checked_at"]} for r in rows}
+
+    def save_creator(self, key: str, data: dict[str, Any]) -> None:
+        with _lock:
+            self.db.execute("INSERT OR REPLACE INTO creators (key, data, checked_at) VALUES (?,?,?)",
+                            (key, json.dumps(data), now()))
             self.db.commit()
 
     # audit ----------------------------------------------------------------

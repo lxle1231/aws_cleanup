@@ -185,3 +185,49 @@ def test_detaches_only_from_stopped_instances(env):
     job = wait_job(client, client.post(f"/api/reports/{rid}/execute",
                                        json={"ids": ids, "dry_run": False, "confirm": "DELETE", "detach_stopped": True}, headers=H).json()["job_id"])
     assert job["items"][0]["status"] == "deleted", job["items"][0]
+
+
+def sh_cluster_row(arn, region="us-east-1"):
+    return [ACCOUNT, "sbx", region, "HIGH", "NOTIFIED", "security-control/EKS.1", arn, "owner_not_set", "Cluster finding", "desc"]
+
+
+def test_delete_eks_and_ecs_clusters(env):
+    client, _ = env
+    eks = boto3.client("eks", region_name="us-east-1")
+    ecs = boto3.client("ecs", region_name="us-east-1")
+    eks.create_cluster(name="demo", roleArn=f"arn:aws:iam::{ACCOUNT}:role/r", resourcesVpcConfig={"subnetIds": ["subnet-1"]})
+    eks.create_nodegroup(clusterName="demo", nodegroupName="ng1", subnets=["subnet-1"], nodeRole=f"arn:aws:iam::{ACCOUNT}:role/n")
+    eks.create_nodegroup(clusterName="demo", nodegroupName="ng2", subnets=["subnet-1"], nodeRole=f"arn:aws:iam::{ACCOUNT}:role/n")
+    eks.create_cluster(name="keepme", roleArn=f"arn:aws:iam::{ACCOUNT}:role/r", resourcesVpcConfig={"subnetIds": ["subnet-1"]},
+                       tags={"DoNotDelete": "true"})
+    ecs.create_cluster(clusterName="apps")
+    ecs.register_task_definition(family="web", containerDefinitions=[{"name": "c", "image": "nginx", "memory": 128}])
+    ecs.create_service(cluster="apps", serviceName="web", taskDefinition="web", desiredCount=1)
+
+    rid = upload(client, make_report([], [
+        sh_cluster_row(f"arn:aws:eks:us-east-1:{ACCOUNT}:cluster/demo"),
+        sh_cluster_row(f"arn:aws:eks:us-east-1:{ACCOUNT}:cluster/keepme"),
+        sh_cluster_row(f"arn:aws:ecs:us-east-1:{ACCOUNT}:cluster/apps"),
+    ]))
+    items = client.get(f"/api/reports/{rid}/items").json()
+    assert sorted(i["fix"] for i in items) == ["delete-ecs-cluster", "delete-eks-cluster", "delete-eks-cluster"]
+    ids = [i["id"] for i in items]
+    live = client.post(f"/api/reports/{rid}/check", json={"ids": ids}, headers=H).json()
+    by_name = {i["resource_id"]: live[i["id"]] for i in items}
+    assert by_name["demo"]["live"] == "ready" and sorted(by_name["demo"]["nodegroups"]) == ["ng1", "ng2"]
+    assert by_name["keepme"]["live"] == "protected"
+    assert by_name["apps"]["services"] == ["web"]
+
+    dry = wait_job(client, client.post(f"/api/reports/{rid}/execute", json={"ids": ids, "dry_run": True}, headers=H).json()["job_id"])
+    assert {i["resource_id"]: i["status"] for i in dry["items"]} == {"demo": "would-delete", "keepme": "blocked", "apps": "would-delete"}
+    assert eks.describe_cluster(name="demo")["cluster"]["name"] == "demo"
+
+    job = wait_job(client, client.post(f"/api/reports/{rid}/execute",
+                                       json={"ids": ids, "dry_run": False, "confirm": "DELETE"}, headers=H).json()["job_id"])
+    st = {i["resource_id"]: i["status"] for i in job["items"]}
+    assert st == {"demo": "deleted", "keepme": "blocked", "apps": "deleted"}, job["items"]
+    assert eks.list_clusters()["clusters"] == ["keepme"]
+    assert [c["status"] for c in ecs.describe_clusters(clusters=["apps"])["clusters"]] in ([], ["INACTIVE"])
+    steps = [a["action"] for a in client.get("/api/audit").json() if a["resource"].endswith("cluster/demo") and not a["dry_run"]]
+    assert steps.count("delete-nodegroup") >= 2 and "delete-cluster" in steps
+    assert steps.index("delete-cluster") < min(i for i, s in enumerate(steps) if s == "delete-nodegroup")  # audit is newest first

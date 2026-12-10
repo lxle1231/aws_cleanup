@@ -41,6 +41,7 @@ async function loadIdentity() {
   $("#identity").innerHTML = `<i class="dot"></i><span>Checking AWS sign-in…</span>`;
   try { S.identity = await api("/api/identity"); } catch (e) { S.identity = { ok: false, error: e.message, profiles: [] }; }
   renderIdentity();
+  startCreatorScan();
 }
 
 function reportAccounts() {
@@ -86,6 +87,38 @@ async function loadItems() {
   renderBadges();
   renderIdentity();
   render();
+  startCreatorScan();
+}
+
+let scanTimer = null;
+async function startCreatorScan(force = false) {
+  const id = S.identity;
+  if (S.reportId == null || !id?.ok || !reportAccounts().includes(id.account)) return;
+  if (!force && !S.items.some((i) => !i.created_by)) return;
+  try {
+    const st = await api(`/api/reports/${S.reportId}/creators${force ? "?force=true" : ""}`, { method: "POST" });
+    showScan(st);
+    if (st.running) pollScan(0);
+  } catch (e) { toast(e.message, "err"); }
+}
+
+async function pollScan(n) {
+  clearTimeout(scanTimer);
+  const st = await api("/api/creators/status");
+  showScan(st);
+  if (st.running) {
+    if (n % 5 === 4) refreshItems();
+    scanTimer = setTimeout(() => pollScan(n + 1), 2000);
+  } else {
+    await refreshItems();
+    if (st.errors) toast(`Could not look up ${st.errors} creator(s): ${st.error}`, "err");
+  }
+}
+
+function showScan(st) {
+  const el = $("#scan");
+  if (st.running) { el.classList.remove("hidden"); el.innerHTML = `<i class="spin"></i>Finding creators in CloudTrail ${st.done}/${st.total}`; }
+  else el.classList.add("hidden");
 }
 
 async function refreshItems() {
@@ -109,17 +142,21 @@ const cost = () => S.items.filter((i) => i.source === "cost");
 const sh = () => S.items.filter((i) => i.source === "securityhub");
 const gd = () => S.items.filter((i) => i.source === "guardduty");
 const sgItems = () => S.items.filter((i) => i.fix === "revoke-open-ingress");
+const CLUSTER_FIXES = ["delete-eks-cluster", "delete-ecs-cluster"];
 const isDone = (i) => i.app_state === "deleted" || i.app_state === "fixed";
 
-function sgGroups() {
+function sgGroups() { return groupBy(sgItems()); }
+function clusterGroups() { return groupBy(S.items.filter((i) => CLUSTER_FIXES.includes(i.fix))); }
+
+function groupBy(list) {
   const m = new Map();
-  for (const i of sgItems()) {
+  for (const i of list) {
     const k = i.region + "|" + i.resource_arn;
     if (!m.has(k)) m.set(k, { key: k, ids: [], items: [], controls: [], severity: "LOW", region: i.region, owner: i.owner, resource_id: i.resource_id, resource_arn: i.resource_arn, account_id: i.account_id, account_name: i.account_name, fix: i.fix });
     const g = m.get(k);
     g.ids.push(i.id); g.items.push(i); g.controls.push(i.action);
     if (sevRank(i.severity) < sevRank(g.severity)) g.severity = i.severity;
-    g.live = g.live || i.live; g.app_state = i.app_state; g.app_note = i.app_note; g.new_this_week = g.new_this_week || i.new_this_week;
+    g.live = g.live || i.live; g.created_by = g.created_by || i.created_by; g.console_url = i.console_url; g.app_state = i.app_state; g.app_note = i.app_note; g.new_this_week = g.new_this_week || i.new_this_week;
   }
   return [...m.values()];
 }
@@ -129,6 +166,8 @@ function renderBadges() {
   const openSg = sgGroups().filter((g) => !isDone(g)).length;
   $("#b-cost").textContent = S.items.length ? openCost || "" : "";
   $("#b-sg").textContent = S.items.length ? openSg || "" : "";
+  const openCl = clusterGroups().filter((g) => !isDone(g)).length;
+  $("#b-cl").textContent = S.items.length ? openCl || "" : "";
   $("#b-sh").textContent = sh().length || "";
   $("#b-gd").textContent = gd().length || "";
 }
@@ -137,6 +176,7 @@ function renderBadges() {
 const TITLES = {
   overview: ["Overview", ""],
   cost: ["Cost savings", "Cost Optimization Hub recommendations. Unused EBS volumes can be snapshotted and deleted here."],
+  clusters: ["Clusters", "EKS and ECS clusters in the report. Deleting removes node groups, Fargate profiles and services first, then the cluster."],
   sg: ["Open security groups", "Security groups Security Hub flags as open to the internet. The fix removes 0.0.0.0/0 and ::/0 inbound rules."],
   securityhub: ["Security Hub", "All failed controls in the report, for review."],
   guardduty: ["GuardDuty", "Threat findings in the report, for review."],
@@ -158,7 +198,7 @@ function render() {
   $("#subtitle").textContent = sub;
   const v = $("#view");
   if (!S.reports.length && !["activity"].includes(S.view)) { renderImport(v); updateSelbar(); return; }
-  ({ overview: renderOverview, cost: renderCost, sg: renderSg, securityhub: renderSh, guardduty: renderGd, activity: renderActivity, reports: renderReports }[S.view] || renderOverview)(v);
+  ({ overview: renderOverview, cost: renderCost, sg: renderSg, clusters: renderClusters, securityhub: renderSh, guardduty: renderGd, activity: renderActivity, reports: renderReports }[S.view] || renderOverview)(v);
   updateSelbar();
 }
 
@@ -229,6 +269,7 @@ function renderOverview(v) {
       <h3>Start here</h3>
       <div class="cta" data-go="cost" data-preset="delete"><div><div class="t">Delete ${delOpen.length} unused EBS volumes</div><div class="d">Snapshot first, then delete. Saves about ${money(delSavings)} a month.</div></div><span class="pill blue">Review →</span></div>
       <div class="cta" data-go="sg"><div><div class="t">Close ${sgOpen.length} security groups open to the internet</div><div class="d">Removes 0.0.0.0/0 and ::/0 inbound rules. Removed rules are saved so they can be restored.</div></div><span class="pill blue">Review →</span></div>
+      ${clusterGroups().length ? `<div class="cta" data-go="clusters"><div><div class="t">Review ${clusterGroups().filter((g) => !isDone(g)).length} EKS and ECS clusters</div><div class="d">Delete unused clusters: node groups and services go first, then the cluster.</div></div><span class="pill blue">Review →</span></div>` : ""}
       <div class="cta" data-go="securityhub"><div><div class="t">Review ${shs.length} Security Hub findings</div><div class="d">${sevCount.CRITICAL} critical and ${sevCount.HIGH} high across ${Object.keys(controls).length} controls.</div></div><span class="pill">Open →</span></div>
       <h3 style="margin-top:22px">Savings by recommendation</h3>
       <div class="bars">${actRows.map(([k, x]) => `<div class="row"><div>${esc(k)} <span class="faint">(${x.n})</span></div><div class="track"><div class="fill" style="width:${(x.s / maxS) * 100}%"></div></div><div class="num">${money(x.s)}</div></div>`).join("")}</div>
@@ -261,6 +302,30 @@ function liveCell(l, appState) {
   const [c, t] = map[l.live] || ["", l.live];
   return `<span class="pill ${c}" title="${esc(l.detail)}">${t}</span>`;
 }
+
+function creatorText(c) {
+  if (!c) return "";
+  return ["found", "used-by", "earliest"].includes(c.status) ? c.user || "" : "";
+}
+
+function creatorCell(c) {
+  if (!c) return `<span class="faint" title="Not looked up yet">…</span>`;
+  const when = c.time ? c.time.replace("T", " ").slice(0, 16) : "";
+  if (c.status === "found") return `<div>${esc(c.user || "unknown")}</div><div class="res-sub" title="${esc(c.event)} at ${esc(c.time)} UTC">${esc(c.event)} · ${esc(when)}</div>`;
+  if (c.status === "used-by") return `<div>${esc(c.user || "unknown")}</div><div class="res-sub">Key used by · ${esc(when)}</div>`;
+  if (c.status === "earliest") return `<div>${esc(c.user || "unknown")}<span class="faint" title="${esc(c.note)}"> *</span></div><div class="res-sub" title="${esc(c.note)}">Earliest seen: ${esc(c.event)}</div>`;
+  if (c.status === "unknown") return `<span class="faint" title="${esc(c.note)}">Unknown (over 90 days)</span>`;
+  if (c.status === "n/a") return `<span class="faint">n/a</span>`;
+  return `<span class="pill red" title="${esc(c.note)}">Lookup failed</span>`;
+}
+
+function consoleLink(url) {
+  return url ? ` <a class="ext" href="${esc(url)}" target="_blank" rel="noopener" title="Open in AWS console" onclick="event.stopPropagation()">↗</a>` : "";
+}
+
+const creatorCol = { label: "Created by", sort: (r) => creatorText(r.created_by) || "~", render: (r) => creatorCell(r.created_by) };
+const creatorFilter = (all, f) => `<select data-f="creator">${opts(uniq(all.map((i) => creatorText(i.created_by))), f.creator, "Anyone")}</select>`;
+const creatorMatch = (i, f) => !f.creator || creatorText(i.created_by) === f.creator;
 
 function uniq(arr) { return [...new Set(arr.filter(Boolean))].sort(); }
 function opts(values, cur, all) { return `<option value="">${all}</option>` + values.map((v) => `<option ${v === cur ? "selected" : ""} value="${esc(v)}">${esc(v)}</option>`).join(""); }
@@ -356,8 +421,8 @@ function renderCost(v) {
     (f.scope !== "review" || !i.actionable) &&
     (f.scope !== "done" || isDone(i)) &&
     (!f.region || i.region === f.region) && (!f.action || `${i.action} ${i.resource_type}` === f.action) &&
-    (!f.owner || i.owner === f.owner) && (!f.live || (f.live === "none" ? !i.live && !i.app_state : (i.live?.live === f.live || i.app_state === f.live))) &&
-    matchQ(f.q, i.resource_id, i.resource_arn, i.recommendation, i.owner, i.live?.name)
+    (!f.owner || i.owner === f.owner) && creatorMatch(i, f) && (!f.live || (f.live === "none" ? !i.live && !i.app_state : (i.live?.live === f.live || i.app_state === f.live))) &&
+    matchQ(f.q, i.resource_id, i.resource_arn, i.recommendation, i.owner, i.live?.name, creatorText(i.created_by))
   ).map((i) => ({ ...i, ids: [i.id], dim: isDone(i) || i.app_state === "kept", why: isDone(i) ? "Already done" : i.app_state === "kept" ? "Marked keep" : "Review only: this app does not change this resource type" }));
 
   table(v, {
@@ -368,12 +433,14 @@ function renderCost(v) {
       <select data-f="action">${opts(uniq(all.map((i) => `${i.action} ${i.resource_type}`)), f.action, "All actions")}</select>
       <select data-f="region">${opts(uniq(all.map((i) => i.region)), f.region, "All regions")}</select>
       <select data-f="owner">${opts(uniq(all.map((i) => i.owner)), f.owner, "All owners")}</select>
+      ${creatorFilter(all, f)}
       <select data-f="live">${opts(["ready", "attached", "gone", "protected", "kept", "deleted"], f.live, "Any live status").replace('Any live status</option>', 'Any live status</option><option value="none" ' + (f.live === "none" ? "selected" : "") + '>Not checked</option>')}</select>`,
     cols: [
-      { label: "Resource", sort: (r) => r.resource_id, render: (r) => `<div class="res"><span class="mono">${esc(r.resource_id)}</span>${r.new_this_week ? `<span class="new">NEW</span>` : ""}</div><div class="res-sub">${esc(r.live?.name || "")}${r.live?.size_gb ? ` ${r.live.size_gb} GiB ${esc(r.live.volume_type || "")}` : ""}</div>` },
+      { label: "Resource", sort: (r) => r.resource_id, render: (r) => `<div class="res"><span class="mono">${esc(r.resource_id)}</span>${consoleLink(r.console_url)}${r.new_this_week ? `<span class="new">NEW</span>` : ""}</div><div class="res-sub">${esc(r.live?.name || "")}${r.live?.size_gb ? ` ${r.live.size_gb} GiB ${esc(r.live.volume_type || "")}` : ""}</div>` },
       { label: "Recommendation", sort: (r) => r.action, render: (r) => `<div>${esc(r.action)} <span class="faint">${esc(r.resource_type)}</span></div><div class="res-sub">${esc(r.recommendation)}</div>` },
-      { label: "Region", sort: (r) => r.region, render: (r) => esc(r.region) },
-      { label: "Owner", sort: (r) => r.owner, render: (r) => r.owner === "owner_not_set" ? `<span class="faint">Not set</span>` : esc(r.owner) },
+      { label: "Region", cls: "nw", sort: (r) => r.region, render: (r) => esc(r.region) },
+      { label: "Owner", cls: "nw", sort: (r) => r.owner, render: (r) => r.owner === "owner_not_set" ? `<span class="faint">Not set</span>` : esc(r.owner) },
+      creatorCol,
       { label: "First reported", sort: (r) => r.first_seen, render: (r) => esc(r.first_seen) },
       { label: "Savings/mo", cls: "num", desc: true, sort: (r) => r.savings, render: (r) => money(r.savings) },
       { label: "Live status", sort: (r) => r.app_state || r.live?.live || "", render: (r) => liveCell(r.live, r.app_state) },
@@ -384,34 +451,41 @@ function renderCost(v) {
 }
 
 /* ---------- security groups ---------- */
-function renderSg(v) {
-  const f = S.filters.sg || (S.filters.sg = { scope: "open" });
-  const all = sgGroups();
+function renderClusters(v) { renderGroupView(v, "clusters", clusterGroups(), "cluster"); }
+function renderSg(v) { renderGroupView(v, "sg", sgGroups(), "sg"); }
+
+function renderGroupView(v, key, all, kind) {
+  const f = S.filters[key] || (S.filters[key] = { scope: "open" });
   const rows = all.filter((g) =>
     (f.scope !== "open" || (!isDone(g))) && (f.scope !== "done" || isDone(g)) &&
-    (!f.region || g.region === f.region) && (!f.severity || g.severity === f.severity) && (!f.owner || g.owner === f.owner) &&
-    matchQ(f.q, g.resource_id, g.owner, g.controls.join(" "), g.live?.name)
+    (!f.region || g.region === f.region) && (!f.severity || g.severity === f.severity) && (!f.owner || g.owner === f.owner) && creatorMatch(g, f) &&
+    (!f.kind || g.fix === f.kind) &&
+    matchQ(f.q, g.resource_id, g.owner, g.controls.join(" "), g.live?.name, creatorText(g.created_by))
   ).map((g) => ({ ...g, dim: isDone(g) || g.app_state === "kept", why: isDone(g) ? "Already fixed" : "Marked keep" }));
 
   table(v, {
-    key: "sg", rows,
+    key, rows,
     selectable: (r) => !isDone(r) && r.app_state !== "kept",
-    toolbar: `<input type="search" data-f="q" placeholder="Search group, owner, control…  ( / )" value="${esc(f.q || "")}">
+    emptyText: kind === "cluster" ? "No EKS or ECS clusters in this report." : undefined,
+    toolbar: `<input type="search" data-f="q" placeholder="Search ${kind === "sg" ? "group" : "cluster"}, owner, creator…  ( / )" value="${esc(f.q || "")}">
+      ${kind === "cluster" ? `<select data-f="kind">${opts([], "", "EKS and ECS")}<option value="delete-eks-cluster" ${f.kind === "delete-eks-cluster" ? "selected" : ""}>EKS</option><option value="delete-ecs-cluster" ${f.kind === "delete-ecs-cluster" ? "selected" : ""}>ECS</option></select>` : ""}
       ${seg("scope", f.scope, [["open", "To fix"], ["done", "Done"], ["", "All"]])}
       <select data-f="severity">${opts(SEV.filter((s) => all.some((g) => g.severity === s)), f.severity, "All severities")}</select>
       <select data-f="region">${opts(uniq(all.map((g) => g.region)), f.region, "All regions")}</select>
-      <select data-f="owner">${opts(uniq(all.map((g) => g.owner)), f.owner, "All owners")}</select>`,
+      <select data-f="owner">${opts(uniq(all.map((g) => g.owner)), f.owner, "All owners")}</select>
+      ${creatorFilter(all, f)}`,
     cols: [
       { label: "Severity", sort: (r) => sevRank(r.severity), render: (r) => `<span class="sev ${r.severity}">${r.severity}</span>` },
-      { label: "Security group", sort: (r) => r.resource_id, render: (r) => `<div class="res"><span class="mono">${esc(r.resource_id)}</span>${r.new_this_week ? `<span class="new">NEW</span>` : ""}</div><div class="res-sub">${esc(r.live?.name || "")}${r.live?.open_rules?.length ? " · " + esc(r.live.open_rules.join("; ")) : ""}</div>` },
+      { label: kind === "sg" ? "Security group" : "Cluster", sort: (r) => r.resource_id, render: (r) => `<div class="res">${kind === "cluster" ? `<span class="chip">${r.fix === "delete-eks-cluster" ? "EKS" : "ECS"}</span>` : ""}<span class="mono">${esc(r.resource_id)}</span>${consoleLink(r.console_url)}${r.new_this_week ? `<span class="new">NEW</span>` : ""}</div><div class="res-sub">${kind === "sg" ? esc(r.live?.name || "") + (r.live?.open_rules?.length ? " · " + esc(r.live.open_rules.join("; ")) : "") : esc(r.live?.live === "ready" ? r.live.detail : "")}</div>` },
       { label: "Failed controls", sort: (r) => r.controls.length, render: (r) => r.controls.map((c) => `<span class="chip">${esc(c)}</span>`).join("") },
-      { label: "Region", sort: (r) => r.region, render: (r) => esc(r.region) },
-      { label: "Owner", sort: (r) => r.owner, render: (r) => r.owner === "owner_not_set" ? `<span class="faint">Not set</span>` : esc(r.owner) },
+      { label: "Region", cls: "nw", sort: (r) => r.region, render: (r) => esc(r.region) },
+      { label: "Owner", cls: "nw", sort: (r) => r.owner, render: (r) => r.owner === "owner_not_set" ? `<span class="faint">Not set</span>` : esc(r.owner) },
+      creatorCol,
       { label: "Live status", sort: (r) => r.app_state || r.live?.live || "", render: (r) => liveCell(r.live, r.app_state) },
     ],
     onRow: (g) => openDrawer(g.items[0], g),
   });
-  bindFilters(v, "sg");
+  bindFilters(v, key);
 }
 
 /* ---------- security hub (review) ---------- */
@@ -420,8 +494,8 @@ function renderSh(v) {
   const all = sh();
   const rows = all.filter((i) =>
     (!f.severity || i.severity === f.severity) && (!f.control || i.action === f.control) && (!f.rtype || i.resource_type === f.rtype) &&
-    (!f.region || i.region === f.region) && (!f.owner || i.owner === f.owner) &&
-    matchQ(f.q, i.resource_id, i.resource_arn, i.title, i.action, i.owner)
+    (!f.region || i.region === f.region) && (!f.owner || i.owner === f.owner) && creatorMatch(i, f) &&
+    matchQ(f.q, i.resource_id, i.resource_arn, i.title, i.action, i.owner, creatorText(i.created_by))
   ).map((i) => ({ ...i, ids: [i.id] }));
   table(v, {
     key: "securityhub", rows,
@@ -431,19 +505,21 @@ function renderSh(v) {
       <select data-f="rtype">${opts(uniq(all.map((i) => i.resource_type)), f.rtype, "All resource types")}</select>
       <select data-f="region">${opts(uniq(all.map((i) => i.region)), f.region, "All regions")}</select>
       <select data-f="owner">${opts(uniq(all.map((i) => i.owner)), f.owner, "All owners")}</select>
+      ${creatorFilter(all, f)}
       <button class="btn" id="csv">Export CSV</button>`,
     cols: [
       { label: "Severity", sort: (r) => sevRank(r.severity), render: (r) => `<span class="sev ${r.severity}">${r.severity}</span>` },
-      { label: "Control", sort: (r) => r.action, render: (r) => `<span class="mono">${esc(r.action)}</span>${r.fix ? ` <span class="pill blue" title="Fixable under Open security groups">Fixable</span>` : ""}` },
-      { label: "Finding", sort: (r) => r.title, render: (r) => `<div>${esc(r.title)}</div><div class="res-sub mono">${esc(r.resource_id)}</div>` },
+      { label: "Control", sort: (r) => r.action, render: (r) => `<span class="mono">${esc(r.action)}</span>${r.fix ? ` <span class="pill blue" title="Can be fixed or deleted from this app">Fixable</span>` : ""}` },
+      { label: "Finding", sort: (r) => r.title, render: (r) => `<div>${esc(r.title)}</div><div class="res-sub mono">${esc(r.resource_id)}${consoleLink(r.console_url)}</div>` },
       { label: "Type", sort: (r) => r.resource_type, render: (r) => `<span class="faint">${esc(r.resource_type)}</span>` },
-      { label: "Region", sort: (r) => r.region, render: (r) => esc(r.region) },
-      { label: "Owner", sort: (r) => r.owner, render: (r) => r.owner === "owner_not_set" ? `<span class="faint">Not set</span>` : esc(r.owner) },
+      { label: "Region", cls: "nw", sort: (r) => r.region, render: (r) => esc(r.region) },
+      { label: "Owner", cls: "nw", sort: (r) => r.owner, render: (r) => r.owner === "owner_not_set" ? `<span class="faint">Not set</span>` : esc(r.owner) },
+      creatorCol,
     ],
     onRow: openDrawer,
   });
   bindFilters(v, "securityhub");
-  $("#csv", v).onclick = () => downloadCsv("security-hub.csv", rows, ["severity", "action", "title", "resource_arn", "resource_type", "account_id", "region", "owner", "status"]);
+  $("#csv", v).onclick = () => downloadCsv("security-hub.csv", rows.map((r) => ({ ...r, created_by: creatorText(r.created_by) })), ["severity", "action", "title", "resource_arn", "resource_type", "account_id", "region", "owner", "created_by", "status", "console_url"]);
 }
 
 function renderGd(v) {
@@ -454,7 +530,8 @@ function renderGd(v) {
       { label: "Severity", sort: (r) => sevRank(r.severity), render: (r) => `<span class="sev ${r.severity}">${r.severity}</span>` },
       { label: "Finding type", sort: (r) => r.action, render: (r) => `<span class="mono">${esc(r.action)}</span>` },
       { label: "Finding", sort: (r) => r.title, render: (r) => `<div>${esc(r.title)}</div><div class="res-sub mono">${esc(r.resource_id)}</div>` },
-      { label: "Region", sort: (r) => r.region, render: (r) => esc(r.region) },
+      { label: "Region", cls: "nw", sort: (r) => r.region, render: (r) => esc(r.region) },
+      creatorCol,
       { label: "First seen", sort: (r) => r.first_seen, render: (r) => esc(r.first_seen.replace("T", " ").slice(0, 16)) },
       { label: "Status", sort: (r) => r.status, render: (r) => `<span class="pill">${esc(r.status)}</span>` },
     ],
@@ -533,6 +610,7 @@ function openDrawer(it, group) {
       ${kv("Account", `${esc(it.account_name)} (${esc(it.account_id)})`)}
       ${kv("Region", esc(it.region))}
       ${kv("Owner", esc(it.owner))}
+      ${kv("Created by", creatorCell(it.created_by || group?.created_by))}
       ${kv("Report status", esc(it.status))}
       ${kv("First seen", esc(it.first_seen))}
       ${kv("ARN", `<span class="mono">${esc(it.resource_arn)}</span>`)}
@@ -545,11 +623,17 @@ function openDrawer(it, group) {
       ${it.extra?.recommendation_id ? kv("Recommendation ID", `<span class="mono">${esc(it.extra.recommendation_id)}</span>`) : ""}
     </dl>
     ${it.description ? `<div class="desc">${esc(it.description)}</div>` : ""}
+    <div style="display:flex;gap:8px;margin-top:14px;flex-wrap:wrap">
+      ${it.console_url ? `<a class="btn" href="${esc(it.console_url)}" target="_blank" rel="noopener">Open in AWS console ↗</a>` : ""}
+      ${it.cloudtrail_url ? `<a class="btn ghost" href="${esc(it.cloudtrail_url)}" target="_blank" rel="noopener" title="CloudTrail event history for this resource (last 90 days)">View in CloudTrail ↗</a>` : ""}
+    </div>
+    ${it.manual ? `<div class="manual"><h3>${esc(it.manual.title)}</h3><ol>${it.manual.steps.map((x) => `<li>${esc(x)}</li>`).join("")}</ol>
+      <div class="muted" style="font-size:12.5px;margin:8px 0 4px">Or with the AWS CLI:</div><pre class="cmd">${esc(it.manual.cli)}</pre><button class="btn sm" id="dcopy">Copy commands</button></div>` : ""}
     <div style="display:flex;gap:8px;margin-top:18px;flex-wrap:wrap">
       ${canAct ? `<button class="btn" id="dcheck">Check live</button>` : ""}
       ${canAct && it.app_state !== "kept" ? `<button class="btn" id="dsel">${ids.every((i) => S.selected.has(i)) ? "Unselect" : "Select"}</button><button class="btn ghost" id="dkeep">Mark keep</button>` : ""}
       ${it.app_state === "kept" ? `<button class="btn" id="dunkeep">Unmark keep</button>` : ""}
-      ${it.fix && it.source === "securityhub" && S.view !== "sg" ? `<button class="btn" id="dgo">Open in Open security groups</button>` : ""}
+      ${it.fix && it.source === "securityhub" && !["sg", "clusters"].includes(S.view) ? `<button class="btn" id="dgo">Go to ${CLUSTER_FIXES.includes(it.fix) ? "Clusters" : "Open security groups"}</button>` : ""}
     </div>`;
   $("#drawer").classList.remove("hidden");
   $("#dclose").onclick = closeDrawer;
@@ -558,7 +642,8 @@ function openDrawer(it, group) {
   if ($("#dsel")) $("#dsel").onclick = () => { const on = !ids.every((i) => S.selected.has(i)); ids.forEach((i) => (on ? S.selected.add(i) : S.selected.delete(i))); render(); ref(); };
   if ($("#dkeep")) $("#dkeep").onclick = async () => { await setKeep(ids, true); ref(); };
   if ($("#dunkeep")) $("#dunkeep").onclick = async () => { await setKeep(ids, false); ref(); };
-  if ($("#dgo")) $("#dgo").onclick = () => go("sg");
+  if ($("#dgo")) $("#dgo").onclick = () => go(CLUSTER_FIXES.includes(it.fix) ? "clusters" : "sg");
+  if ($("#dcopy")) $("#dcopy").onclick = () => { navigator.clipboard.writeText(it.manual.cli); toast("Copied"); };
 }
 
 function openAuditDrawer(r) {
@@ -586,14 +671,16 @@ function selectedItems() { return [...S.selected].map((id) => S.byId.get(id)).fi
 function updateSelbar() {
   const its = selectedItems();
   const bar = $("#selbar");
-  if (!its.length || !["cost", "sg", "overview"].includes(S.view)) { bar.classList.add("hidden"); return; }
+  if (!its.length || !["cost", "sg", "clusters", "overview"].includes(S.view)) { bar.classList.add("hidden"); return; }
   bar.classList.remove("hidden");
   const vols = its.filter((i) => i.fix === "delete-volume");
   const sgs = new Set(its.filter((i) => i.fix === "revoke-open-ingress").map((i) => i.resource_arn));
   const parts = [];
   if (vols.length) parts.push(`${vols.length} volume${vols.length > 1 ? "s" : ""} · ${money(vols.reduce((a, i) => a + i.savings, 0))}/mo`);
   if (sgs.size) parts.push(`${sgs.size} security group${sgs.size > 1 ? "s" : ""}`);
-  $("#sel-count").textContent = vols.length + sgs.size;
+  const cls = new Set(its.filter((i) => CLUSTER_FIXES.includes(i.fix)).map((i) => i.resource_arn));
+  if (cls.size) parts.push(`${cls.size} cluster${cls.size > 1 ? "s" : ""}`);
+  $("#sel-count").textContent = vols.length + sgs.size + cls.size;
   $("#sel-sub").textContent = parts.join(" · ");
 }
 
@@ -640,7 +727,14 @@ function drawRun(ids) {
   const sgMap = new Map();
   its.filter((i) => i.fix === "revoke-open-ingress").forEach((i) => sgMap.set(i.resource_arn, i));
   const sgs = [...sgMap.values()];
-  const rowsFor = [...vols, ...sgs];
+  const clMap = new Map();
+  its.filter((i) => CLUSTER_FIXES.includes(i.fix)).forEach((i) => clMap.set(i.resource_arn, i));
+  const cls = [...clMap.values()];
+  const rowsFor = [...vols, ...sgs, ...cls];
+  const changeText = (i) => i.fix === "delete-volume" ? (runOpts.snapshot ? "Snapshot, then delete" : "Delete") + (status(i) === "attached" ? " (detach first)" : "")
+    : i.fix === "revoke-open-ingress" ? "Remove open inbound rules"
+    : i.fix === "delete-eks-cluster" ? `Delete ${(i.live?.nodegroups || []).length} node group(s)${(i.live?.fargate_profiles || []).length ? ` and ${i.live.fargate_profiles.length} Fargate profile(s)` : ""}, then the EKS cluster`
+    : `Delete ${(i.live?.services || []).length} service(s), then the ECS cluster`;
   const status = (i) => i.live?.live || "unknown";
   const willAct = (i) => status(i) === "ready" || (status(i) === "attached" && runOpts.detach_stopped && i.live?.attachments?.[0]?.instance_state === "stopped");
   const acting = rowsFor.filter(willAct);
@@ -656,7 +750,7 @@ function drawRun(ids) {
     <div class="modal-body">
       <div class="summary">
         <div class="s"><div class="v">${acting.filter((i) => i.fix === "delete-volume").length}</div><div class="l">Volumes to delete</div></div>
-        <div class="s"><div class="v">${acting.filter((i) => i.fix !== "delete-volume").length}</div><div class="l">Security groups to close</div></div>
+        <div class="s"><div class="v">${acting.filter((i) => i.fix === "revoke-open-ingress").length}${cls.length ? ` / ${acting.filter((i) => CLUSTER_FIXES.includes(i.fix)).length}` : ""}</div><div class="l">Security groups to close${cls.length ? " / clusters to delete" : ""}</div></div>
         <div class="s"><div class="v">${money(savings)}</div><div class="l">Monthly savings</div></div>
         <div class="s"><div class="v">${skipped}</div><div class="l">Skipped (see status)</div></div>
       </div>
@@ -670,9 +764,10 @@ function drawRun(ids) {
         ${opt("keep_web_ports", "Leave ports 80 and 443 open", "Public web traffic rules are kept. Turn off to remove every internet-open inbound rule.", sgs.length)}
       </div>
       ${!runOpts.snapshot && vols.length ? `<div class="notice">Without a snapshot, deleted volume data cannot be recovered.</div>` : ""}
+      ${cls.length ? `<div class="notice">Cluster deletion cannot be undone and has no snapshot. EKS and ECS have no AWS dry run, so a dry run here shows the plan without checking permissions. Deleting an EKS cluster usually takes 10 to 20 minutes.</div>` : ""}
       ${S.identity && !S.identity.ok ? `<div class="notice">You are not signed in to AWS: ${esc(S.identity.error || "")}</div>` : ""}
       <table class="small-table"><thead><tr><th>Resource</th><th>Change</th><th>Region</th><th>Live status</th><th>Detail</th></tr></thead><tbody>
-        ${rowsFor.map((i) => `<tr class="${willAct(i) ? "" : "dim"}"><td class="mono">${esc(i.resource_id)}</td><td>${i.fix === "delete-volume" ? (runOpts.snapshot ? "Snapshot, then delete" : "Delete") + (status(i) === "attached" ? " (detach first)" : "") : "Remove open inbound rules"}</td><td>${esc(i.region)}</td><td>${liveCell(i.live, i.app_state)}</td><td class="res-sub" title="${esc(i.live?.detail || "")}">${esc(i.live?.detail || "")}</td></tr>`).join("")}
+        ${rowsFor.map((i) => `<tr class="${willAct(i) ? "" : "dim"}"><td class="mono">${esc(i.resource_id)}</td><td>${esc(changeText(i))}</td><td>${esc(i.region)}</td><td>${liveCell(i.live, i.app_state)}</td><td class="res-sub" title="${esc(i.live?.detail || "")}">${esc(i.live?.detail || "")}</td></tr>`).join("")}
       </tbody></table>
     </div>
     <div class="modal-foot">
@@ -689,7 +784,7 @@ function drawRun(ids) {
   const btn = $("#m-run");
   const confirmEl = $("#m-confirm");
   if (confirmEl) { confirmEl.oninput = () => (btn.disabled = !(acting.length && confirmEl.value.trim().toUpperCase() === "DELETE")); confirmEl.focus(); }
-  const runIds = acting.flatMap((i) => i.fix === "revoke-open-ingress" ? its.filter((x) => x.resource_arn === i.resource_arn).map((x) => x.id) : [i.id]);
+  const runIds = acting.flatMap((i) => i.fix !== "delete-volume" ? its.filter((x) => x.resource_arn === i.resource_arn).map((x) => x.id) : [i.id]);
   btn.onclick = () => startJob(runIds, ids, confirmEl?.value.trim().toUpperCase() || "");
 }
 
@@ -751,8 +846,9 @@ function wire() {
   $("#import-btn").onclick = () => $("#file").click();
   $("#file").onchange = (e) => { importFile(e.target.files[0]); e.target.value = ""; };
   $("#refresh-id").onclick = loadIdentity;
+  $("#scan").onclick = () => {};
   $("#profile").onchange = async (e) => {
-    try { S.identity = await api("/api/profile", { method: "POST", body: { profile: e.target.value } }); renderIdentity(); await refreshItems(); }
+    try { S.identity = await api("/api/profile", { method: "POST", body: { profile: e.target.value } }); renderIdentity(); await refreshItems(); startCreatorScan(); }
     catch (err) { toast(err.message, "err"); }
   };
   $("#sel-clear").onclick = () => { S.selected.clear(); render(); };

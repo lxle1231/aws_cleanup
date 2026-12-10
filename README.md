@@ -19,7 +19,23 @@ clean up the resources you choose, safely.
   - *Security Hub findings for security groups open to the internet*
     (EC2.13, EC2.14, EC2.18, EC2.19, EC2.53, EC2.54): remove the `0.0.0.0/0`
     and `::/0` inbound rules. Ports 80 and 443 are kept by default.
+  - *EKS and ECS clusters* listed in the Security Hub findings: for EKS, delete
+    every node group and Fargate profile, wait for them, then delete the cluster.
+    For ECS, scale down and delete every service, stop remaining tasks,
+    deregister container instances, then delete the cluster. EC2 instances and
+    Auto Scaling groups behind an ECS cluster are not deleted.
   Everything else (rightsizing, Graviton, other Security Hub controls, GuardDuty) is review only.
+- **Created by**: every table has a *Created by* column, looked up from
+  CloudTrail event history in the background after import (cached, so each
+  resource is looked up once). CloudTrail only keeps 90 days of history, so:
+  a plain name means the create event was found; a name with `*` is the
+  earliest activity CloudTrail still has (the resource is older than 90 days);
+  *Unknown* means no events at all in 90 days. For IAM access keys it shows
+  who used the key.
+- **Console links and manual steps**: each resource links to its page in the
+  AWS console (↗) and to its CloudTrail history. For resources the app can
+  delete or fix, the details panel lists step-by-step console instructions and
+  the equivalent AWS CLI commands, so you can inspect and delete it yourself.
 - **Audit**: every check, dry run and change is logged with time, AWS identity,
   resource and result. Export it as CSV from the Activity log.
 
@@ -31,6 +47,7 @@ clean up the resources you choose, safely.
 - **Only resources in the imported report** can be acted on. The server rejects anything else.
 - The signed-in AWS account must match the account in the report.
 - Each resource is checked again in AWS right before it is changed.
+- Before a cluster is deleted, its node group and service configuration is saved in the activity log.
 - Volumes are snapshotted first (tagged `aws-cleanup:source-volume`) and only
   deleted after the snapshot completes. If the snapshot fails, the volume is kept.
 - Attached volumes are skipped. You can opt in to detaching them, and even then
@@ -68,7 +85,16 @@ ec2:DescribeVolumes, ec2:DescribeInstances, ec2:DescribeSnapshots
 ec2:CreateSnapshot, ec2:CreateTags, ec2:DeleteVolume, ec2:DetachVolume
 ec2:DescribeSecurityGroups, ec2:DescribeSecurityGroupRules
 ec2:RevokeSecurityGroupIngress
+cloudtrail:LookupEvents
+eks:DescribeCluster, eks:ListNodegroups, eks:DescribeNodegroup, eks:ListFargateProfiles
+eks:DeleteNodegroup, eks:DeleteFargateProfile, eks:DeleteCluster
+ecs:DescribeClusters, ecs:ListServices, ecs:ListTasks, ecs:ListContainerInstances
+ecs:UpdateService, ecs:DeleteService, ecs:DescribeServices, ecs:StopTask
+ecs:DeregisterContainerInstance, ecs:DeleteCluster
 ```
+
+EKS and ECS have no AWS dry run. A dry run of a cluster deletion shows the plan
+(node groups, services and so on) but cannot confirm permissions.
 
 A dry run tells you up front if any of these are missing.
 
@@ -85,5 +111,6 @@ reports: this repository is public and they contain account data.
 No real AWS calls are made.
 
 Layout: `app/parser.py` reads the report, `app/aws.py` does live checks and
-jobs, `app/store.py` is the SQLite store, `app/server.py` is the API, and
+jobs, `app/clusters.py` handles EKS and ECS, `app/creators.py` does the
+CloudTrail lookups, `app/links.py` builds console links and manual steps, `app/store.py` is the SQLite store, `app/server.py` is the API, and
 `app/static/` is the UI (plain HTML, CSS and JavaScript, no build step).

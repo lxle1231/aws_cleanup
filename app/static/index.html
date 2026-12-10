@@ -19,6 +19,7 @@
       <div class="nav-label">Take action</div>
       <a data-view="cost"><span class="ico">$</span>Cost savings<span class="badge" id="b-cost"></span></a>
       <a data-view="sg"><span class="ico">⛨</span>Open security groups<span class="badge" id="b-sg"></span></a>
+      <a data-view="clusters"><span class="ico">⬢</span>Clusters<span class="badge" id="b-cl"></span></a>
       <div class="nav-label">Review</div>
       <a data-view="securityhub"><span class="ico">◎</span>Security Hub<span class="badge muted" id="b-sh"></span></a>
       <a data-view="guardduty"><span class="ico">◉</span>GuardDuty<span class="badge muted" id="b-gd"></span></a>
@@ -40,6 +41,7 @@
         <div class="subtitle" id="subtitle"></div>
       </div>
       <div class="top-right">
+        <div class="scan hidden" id="scan"></div>
         <div class="identity" id="identity"></div>
         <select id="profile" title="AWS profile"></select>
         <button class="btn ghost icon" id="refresh-id" title="Check AWS sign-in again">↻</button>

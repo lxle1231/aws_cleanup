@@ -186,3 +186,15 @@ input[type=checkbox]:disabled{cursor:not-allowed}
 .toast.ok{background:#14532d}
 pre.cmd{white-space:pre-wrap;word-break:break-all;background:#0f172a;color:#e2e8f0;padding:10px 12px;border-radius:8px;font-size:12px}
 @media (max-width:1100px){.kpis{grid-template-columns:repeat(2,1fr)}.two{grid-template-columns:1fr}}
+
+a.ext{color:var(--blue);text-decoration:none;font-weight:700;margin-left:4px;padding:0 3px;border-radius:4px}
+a.ext:hover{background:var(--blue-50)}
+a.btn{text-decoration:none;display:inline-block}
+.manual{margin-top:18px;border:1px solid var(--line);border-radius:10px;padding:14px 16px;background:#fcfdff}
+.manual h3{margin:0 0 8px;font-size:14px}
+.manual ol{margin:0;padding-left:20px;font-size:13px;line-height:1.55;color:var(--ink)}
+.manual li{margin-bottom:5px}
+.scan{font-size:12.5px;color:var(--ink2);display:flex;align-items:center;gap:7px;padding:6px 10px;border:1px solid var(--line);border-radius:8px;background:#f8fafc}
+.spin{width:12px;height:12px;border:2px solid #cbd5e1;border-top-color:var(--blue);border-radius:50%;animation:spin .8s linear infinite;display:inline-block}
+@keyframes spin{to{transform:rotate(360deg)}}
+.res{white-space:nowrap} td.nw{white-space:nowrap}
